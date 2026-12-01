@@ -111,7 +111,7 @@ export const sessionsDb = {
 
     // First, ensure the project path is recorded in the projects table,
     // since it's a foreign key in the sessions table.
-    projectsDb.createProjectPath(normalizedProjectPath);
+    projectsDb.ensureDiscoveredProjectPath(normalizedProjectPath);
 
     const existing = db
       .prepare(

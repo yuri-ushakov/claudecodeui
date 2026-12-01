@@ -94,10 +94,11 @@ test('provider session id reports a missing app session', { concurrency: false }
 
 test('recent sessions map project metadata and preserve database pagination', { concurrency: false }, async () => {
   await withIsolatedDatabase(() => {
+    const projectPath = '/workspace/recent-project';
     sessionsDb.createSession(
       'older-session',
       'claude',
-      '/tmp/recent-project',
+      projectPath,
       'Older conversation',
       '2026-08-01T08:00:00.000Z',
       '2026-08-01T09:00:00.000Z',
@@ -105,14 +106,14 @@ test('recent sessions map project metadata and preserve database pagination', { 
     sessionsDb.createSession(
       'newer-session',
       'codex',
-      '/tmp/recent-project',
+      projectPath,
       'Newer conversation',
       '2026-08-01T10:00:00.000Z',
       '2026-08-01T11:00:00.000Z',
     );
-    projectsDb.updateCustomProjectName('/tmp/recent-project', 'Recent Project');
+    projectsDb.updateCustomProjectName(projectPath, 'Recent Project');
 
-    const project = projectsDb.getProjectPath('/tmp/recent-project');
+    const project = projectsDb.getProjectPath(projectPath);
     const page = sessionsService.listRecentSessions(1, 0);
 
     assert.deepEqual(page, {

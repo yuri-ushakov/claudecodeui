@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { getConnection } from '@/modules/database/connection.js';
+import { shouldArchiveDiscoveredProject } from '@/modules/database/repositories/project-auto-archive.js';
 import type { CreateProjectPathResult, ProjectRepositoryRow } from '@/shared/types.js';
 import { normalizeProjectPath } from '@/shared/utils.js';
 
@@ -42,6 +43,22 @@ export const projectsDb = {
             outcome: 'active_conflict',
             project: existingProject,
         };
+    },
+
+    /** Used by session indexing to register a cwd while preserving every existing project row. */
+    ensureDiscoveredProjectPath(projectPath: string): void {
+        const db = getConnection();
+        const normalizedProjectPath = normalizeProjectPath(projectPath);
+        db.prepare(`
+            INSERT INTO projects (project_id, project_path, custom_project_name, isArchived)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(project_path) DO NOTHING
+        `).run(
+            randomUUID(),
+            normalizedProjectPath,
+            normalizeProjectDisplayName(normalizedProjectPath, null),
+            shouldArchiveDiscoveredProject(normalizedProjectPath) ? 1 : 0,
+        );
     },
 
     getProjectPath(projectPath: string): ProjectRepositoryRow | null {
