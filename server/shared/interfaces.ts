@@ -41,6 +41,8 @@ export interface IProviderRuntime {
     context: ProviderRuntimeContext,
   ): Promise<unknown>;
   abort(sessionId: string): boolean | Promise<boolean>;
+  /** Releases the old live process after its idle session has been detached from the transcript. */
+  discardSessionContext?(sessionId: string): void;
   permissions?: ProviderRuntimePermissionGateway;
   /**
    * Sessions with background tasks still outstanding, whether or not their
@@ -52,7 +54,8 @@ export interface IProviderRuntime {
   /**
    * Stops one outstanding background task. Resolves false when the session has
    * no live process or that process is not tracking the task — it already
-   * settled, or the id was never one of its own.
+   * settled, or the id was never one of its own. Rejects when the stop does
+   * not take, so the caller can report it (`TASK_STOP_FAILED`).
    */
   stopBackgroundTask?(sessionId: string, taskId: string): Promise<boolean>;
   /**

@@ -242,6 +242,31 @@ test('a turn from another writer is served by the same process, and its events g
   });
 });
 
+test('clearing context releases an idle process and starts the next turn without a resume', async () => {
+  await withConversation('app-held-clear-context', async ({ script, turn, sessionId }) => {
+    const first = turn(createWriter());
+    await settle();
+    script.emit(init());
+    script.emit(result());
+    await first;
+    const oldProcess = script.process(0);
+    assert.equal(oldProcess.released(), false);
+
+    claudeRuntime.discardSessionContext(sessionId);
+    assert.equal(getHeldSession(sessionId), null);
+    await settle();
+    assert.equal(oldProcess.released(), true);
+
+    const second = turn(createWriter());
+    await settle();
+    assert.equal(script.starts(), 2);
+    assert.equal(script.options().resume, undefined);
+    script.emit(init());
+    script.emit(result());
+    await second;
+  });
+});
+
 test('a permission request raised in a later turn reaches that turn\'s writer', async () => {
   await withConversation('app-held-permissions', async ({ script, turn }) => {
     const station = createWriter();

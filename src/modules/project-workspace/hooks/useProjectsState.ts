@@ -307,7 +307,8 @@ const upsertSessionIntoProject = (project: Project, event: SessionUpsertedEvent)
 
   const next: Project = { ...project, sessions: nextSessions };
   if (inserted) {
-    const total = Number(project.sessionMeta?.total ?? 0) + 1;
+    const wasAncestor = sessions.some((session) => session.forkAncestors?.some((ancestor) => aliasIds.has(ancestor.id)));
+    const total = Number(project.sessionMeta?.total ?? 0) + (wasAncestor ? 0 : 1);
     next.sessionMeta = {
       ...project.sessionMeta,
       total,
@@ -335,23 +336,31 @@ const removeSessionFromProject = (project: Project, sessionIdToDelete: string): 
 /**
  * Drops every row listed under any of `sessionIds` (a session can still be
  * shown under its provider id before the merge into its app row). Returns the
- * same project when it holds none of them, so a second removal of a row that
- * is already gone changes nothing — `sessionMeta.total` is decremented only
- * for rows actually removed.
+ * same project when it holds none of them. A fork ancestor can identify an
+ * off-page session that the server included in `sessionMeta.total`. Repeated
+ * ancestor references and repeated archive events each count only once.
  */
 const removeSessionAliasesFromProject = (project: Project, sessionIds: ReadonlySet<string>): Project => {
   const sessions = project.sessions ?? [];
-  const nextSessions = sessions.filter((session) => !sessionIds.has(String(session.id)));
-  if (nextSessions.length === sessions.length) {
-    return project;
-  }
+  let changed = false;
+  const nextSessions = sessions.filter((session) => {
+    if (!sessionIds.has(String(session.id))) return true;
+    changed = true;
+    return false;
+  }).map((session) => {
+    const ancestors = session.forkAncestors;
+    if (!ancestors?.some((ancestor) => sessionIds.has(ancestor.id))) return session;
+    changed = true;
+    return { ...session, forkAncestors: ancestors.filter((ancestor) => !sessionIds.has(ancestor.id)) };
+  });
+  if (!changed) return project;
 
   const updatedProject: Project = {
     ...project,
     sessions: nextSessions,
   };
 
-  const removedCount = sessions.length - nextSessions.length;
+  const removedCount = sessions.length - nextSessions.length || 1;
   const totalSessions = Math.max(0, Number(project.sessionMeta?.total ?? 0) - removedCount);
   updatedProject.sessionMeta = {
     ...project.sessionMeta,
@@ -367,14 +376,21 @@ const removeSessionAliasesFromProject = (project: Project, sessionIds: ReadonlyS
 // the sidebar list does not re-render for projects the rename did not touch.
 const renameSessionInProject = (project: Project, sessionIdToRename: string, summary: string): Project => {
   const sessions = project.sessions ?? [];
-  const existingIndex = sessions.findIndex((session) => session.id === sessionIdToRename);
-  if (existingIndex < 0 || sessions[existingIndex].summary === summary) {
-    return project;
-  }
-
-  const nextSessions = [...sessions];
-  nextSessions[existingIndex] = { ...sessions[existingIndex], summary };
-  return { ...project, sessions: nextSessions };
+  let changed = false;
+  const nextSessions = sessions.map((session) => {
+    let next = session;
+    if (session.id === sessionIdToRename && session.summary !== summary) {
+      next = { ...next, summary };
+    }
+    if (session.forkAncestors?.some((ancestor) => ancestor.id === sessionIdToRename && ancestor.summary !== summary)) {
+      next = { ...next, forkAncestors: session.forkAncestors.map((ancestor) => (
+        ancestor.id === sessionIdToRename ? { ...ancestor, summary } : ancestor
+      )) };
+    }
+    if (next !== session) changed = true;
+    return next;
+  });
+  return changed ? { ...project, sessions: nextSessions } : project;
 };
 
 const VALID_TABS: Set<string> = new Set(['chat', 'files', 'shell', 'git', 'tasks', 'browser']);

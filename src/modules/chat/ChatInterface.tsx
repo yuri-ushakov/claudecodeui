@@ -11,6 +11,7 @@ import { TranscriptSessionContext } from '@/modules/chat/context/TranscriptSessi
 import { api } from '@/shared/api';
 import type {
   ChatMessage,
+  LLMProvider,
   Project,
   ProjectSession,
   SessionEstablishedContext,
@@ -22,6 +23,7 @@ import { useChatSessionState } from '@/modules/chat/hooks/useChatSessionState';
 import { useChatRealtimeHandlers } from '@/modules/chat/hooks/useChatRealtimeHandlers';
 import { useChatComposerState } from '@/modules/chat/hooks/useChatComposerState';
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
+import { useEscapeToAbortSession } from '@/modules/chat/hooks/useEscapeToAbortSession';
 import {
   useProcessingSessions,
   useSessionProtectionActions,
@@ -102,36 +104,6 @@ function ChatInterface({
   }, []);
 
   const {
-    provider,
-    setProvider,
-    providerModels,
-    setStoredProviderModel,
-    currentProviderEffort,
-    currentProviderEffortOptions,
-    currentProviderModel,
-    currentProviderModelOptions,
-    permissionMode,
-    pendingPermissionRequests,
-    setPendingPermissionRequests,
-    availablePermissionModes,
-    selectPermissionMode,
-    cyclePermissionMode,
-    providerModelCatalog,
-    providerModelsLoading,
-    providerModelActions,
-    selectProviderModel,
-    selectProviderEffort,
-    resolvePermissionModeForProvider,
-    supportsMessageEditing,
-    supportsSessionForking,
-    supportsSideQuestions,
-    supportsSteering,
-  } = useChatProviderState({
-    selectedSession,
-    selectedProject,
-  });
-
-  const {
     chatMessages,
     addMessage,
     sessionActivity,
@@ -179,14 +151,98 @@ function ChatInterface({
     sessionStore,
   });
 
+  const {
+    provider,
+    setProvider,
+    providerModels,
+    currentProviderEffort,
+    currentProviderEffortOptions,
+    currentProviderModel,
+    currentProviderModelOptions,
+    permissionMode,
+    pendingPermissionRequests,
+    setPendingPermissionRequests,
+    availablePermissionModes,
+    selectPermissionMode,
+    cyclePermissionMode,
+    providerModelCatalog,
+    providerModelsLoading,
+    providerModelActions,
+    selectProviderModel,
+    seedSessionSelection,
+    savesPickOnSession,
+    selectProviderEffort,
+    resolvePermissionModeForProvider,
+    supportsMessageEditing,
+    supportsSessionForking,
+    supportsSideQuestions,
+    supportsSteering,
+    supportsContextClearing,
+  } = useChatProviderState({
+    selectedSession,
+    selectedProject,
+    newSessionTrigger,
+    currentSessionId,
+  });
+
   // Brand-new conversation: the composer allocated a stable session id via
   // the session gateway before the first send. Record it locally and put it
   // in the URL — this id never changes again, so there is no later handoff.
   const handleSessionEstablished = useCallback<NonNullable<ChatInterfaceProps['onSessionEstablished']>>((sessionId, context) => {
+    seedSessionSelection({
+      provider: context.provider,
+      sessionId,
+      selection: context.selection,
+      projectPath: context.project.fullPath,
+      newSessionTrigger: context.newSessionTrigger,
+    });
     setCurrentSessionId(sessionId);
     onSessionEstablished?.(sessionId, context);
     onNavigateToSession?.(sessionId);
-  }, [setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
+  }, [seedSessionSelection, setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
+
+  /**
+   * Clears the open session's context: the conversation stays on screen, with
+   * a divider where the clear happened, and the next message starts fresh.
+   */
+  const handleClearContext = useCallback(async () => {
+    const sessionId = currentSessionId || selectedSession?.id;
+    if (!supportsContextClearing) {
+      addMessage({ type: 'assistant', content: t('misc.clearContextUnsupported'), timestamp: Date.now() });
+      return;
+    }
+    // A chat that has not sent its first message has no context yet.
+    if (!sessionId) {
+      addMessage({ type: 'assistant', content: t('misc.clearContextEmpty'), timestamp: Date.now() });
+      return;
+    }
+
+    try {
+      const response = await api.clearSessionContext(sessionId);
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(payload?.error?.message || payload?.message || `HTTP ${response.status}`);
+      }
+      if (!payload?.data?.cleared) {
+        addMessage({ type: 'assistant', content: t('misc.clearContextEmpty'), timestamp: Date.now() });
+        return;
+      }
+      // The counter described the context that was just left behind.
+      setTokenBudget(null);
+      // Brings in the divider the server now ends the history with.
+      await requestLatestMessages(sessionId, true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addMessage({ type: 'error', content: t('misc.clearContextFailed', { message }), timestamp: Date.now() });
+    }
+  }, [addMessage, currentSessionId, requestLatestMessages, selectedSession?.id, setTokenBudget, supportsContextClearing, t]);
+
+  // The button asks first: unlike a typed `/clear`, a click can be a slip.
+  const handleClearContextClick = useCallback(() => {
+    if (window.confirm(t('misc.clearContextConfirm'))) {
+      void handleClearContext();
+    }
+  }, [handleClearContext, t]);
 
   const {
     input,
@@ -210,7 +266,8 @@ function ChatInterface({
     selectFile,
     attachedFiles,
     setAttachedFiles,
-    fileErrors,
+    attachmentRejections,
+    dismissAttachmentRejections,
     getRootProps,
     getInputProps,
     isDragActive,
@@ -247,6 +304,7 @@ function ChatInterface({
     selectedProject,
     selectedSession,
     currentSessionId,
+    newSessionTrigger,
     provider,
     permissionMode,
     cyclePermissionMode,
@@ -264,6 +322,7 @@ function ChatInterface({
     onSessionEstablished: handleSessionEstablished,
     onFileOpen,
     onShowSettings,
+    onClearContext: handleClearContext,
     scrollToBottom,
     addMessage,
     setIsUserScrolledUp,
@@ -333,25 +392,11 @@ function ChatInterface({
 
   usePaletteOpsRegister({ insertComposerText });
 
-  useEffect(() => {
-    if (!canAbortSession) {
-      return;
-    }
-
-    const handleGlobalEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) {
-        return;
-      }
-
-      event.preventDefault();
-      handleAbortSession();
-    };
-
-    document.addEventListener('keydown', handleGlobalEscape, { capture: true });
-    return () => {
-      document.removeEventListener('keydown', handleGlobalEscape, { capture: true });
-    };
-  }, [canAbortSession, handleAbortSession]);
+  useEscapeToAbortSession({
+    canAbortSession,
+    onAbortSession: handleAbortSession,
+    composerRef: textareaRef,
+  });
 
   useEffect(() => {
     return () => {
@@ -382,7 +427,7 @@ function ChatInterface({
   }, [onNavigateToSession, selectedSession?.id]);
 
   const { scheduledMessages, schedule: scheduleMessage, cancel: cancelScheduledMessage } =
-    useScheduledMessages(currentSessionId || selectedSession?.id || null, subscribe);
+    useScheduledMessages(selectedSession?.id || currentSessionId || null, subscribe);
 
   /**
    * Hands the composer's current text to the server to send later, and clears
@@ -417,21 +462,23 @@ function ChatInterface({
 
   // A composer pick becomes the default for new chats and, when a session is
   // open, is recorded against that session so reopening it restores this model.
-  const handleSelectComposerModel = useCallback(async (model: string) => {
-    try {
-      await selectProviderModel(provider, model, currentSessionId || selectedSession?.id || null);
-    } catch (error) {
-      console.error('Error changing the active session model:', error);
-    }
-  }, [currentSessionId, provider, selectProviderModel, selectedSession?.id]);
+  // The empty state picks for any provider, the composer for its own. Either
+  // pick also replaces the model a new chat takes from its project.
+  const pickProviderModel = useCallback((targetProvider: LLMProvider, model: string) => {
+    selectProviderModel(targetProvider, model)
+      .catch((error) => console.error('Error changing the model:', error));
+  }, [selectProviderModel]);
+  const handleSelectComposerModel = useCallback((model: string) => {
+    pickProviderModel(provider, model);
+  }, [pickProviderModel, provider]);
 
   const handleSelectComposerEffort = useCallback(async (effort: string) => {
     try {
-      await selectProviderEffort(provider, effort, currentSessionId || selectedSession?.id || null);
+      await selectProviderEffort(provider, effort);
     } catch (error) {
       console.error('Error changing the active session reasoning effort:', error);
     }
-  }, [currentSessionId, provider, selectProviderEffort, selectedSession?.id]);
+  }, [provider, selectProviderEffort]);
 
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve enough bottom space to keep the floating status tab from
@@ -487,7 +534,7 @@ function ChatInterface({
               setProvider={setProvider}
               textareaRef={textareaRef}
               providerModels={providerModels}
-              setProviderModel={setStoredProviderModel}
+              setProviderModel={pickProviderModel}
               providerModelCatalog={providerModelCatalog}
               providerModelActions={providerModelActions}
               providerModelsLoading={providerModelsLoading}
@@ -563,6 +610,7 @@ function ChatInterface({
           modelsLoading={providerModelsLoading}
           tokenBudget={tokenBudget}
           onShowTokenUsage={showCostModal}
+          onClearContext={supportsContextClearing && (currentSessionId || selectedSession?.id) ? handleClearContextClick : undefined}
           isEditingSentMessage={Boolean(editingAnchorId)}
           onCancelEditMessage={cancelEditMessage}
           scheduledMessages={scheduledMessages}
@@ -588,7 +636,8 @@ function ChatInterface({
               previous.filter((_, currentIndex) => currentIndex !== index),
             )
           }
-          fileErrors={fileErrors}
+          attachmentRejections={attachmentRejections}
+          onDismissAttachmentRejections={dismissAttachmentRejections}
           showFileDropdown={showFileDropdown}
           filteredFiles={filteredFiles}
           selectedFileIndex={selectedFileIndex}
@@ -630,7 +679,7 @@ function ChatInterface({
         providerModelActions={providerModelActions}
         activeProvider={provider}
         activeProviderModel={currentProviderModel}
-        currentSessionId={currentSessionId || selectedSession?.id || null}
+        savesPickOnSession={savesPickOnSession}
         onSelectProviderModel={selectProviderModel}
       />
     </PermissionContext.Provider>
