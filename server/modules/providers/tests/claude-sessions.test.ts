@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { restoreArchivedProject } from '@/modules/projects/index.js';
 import { ClaudeSessionsProvider } from '@/modules/providers/list/claude/claude-sessions.provider.js';
 import { ClaudeSessionSynchronizer } from '@/modules/providers/list/claude/claude-session-synchronizer.provider.js';
 import { buildLookupMap, extractFirstValidJsonlData } from '@/shared/utils.js';
@@ -1888,6 +1889,104 @@ test('buildLookupMap skips rows with non-string key or value', async () => {
 });
 
 // ---------------------------------------------------------------------------
+test('Claude scans archive only newly discovered projects matching the server policy', async (t) => {
+  const projectsHome = path.join(os.homedir(), 'Projects');
+  const fixtureHome = await mkdtemp(path.join(os.tmpdir(), 'claude-archive-home-'));
+  const restoreHome = patchHomeDir(fixtureHome);
+  const originalSetting = process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE;
+  delete process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE;
+  t.after(async () => {
+    restoreHome();
+    if (originalSetting === undefined) {
+      delete process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE;
+    } else {
+      process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE = originalSetting;
+    }
+    await rm(fixtureHome, { recursive: true, force: true });
+  });
+
+  const transcripts = path.join(fixtureHome, '.claude', 'projects', 'fixtures');
+  await mkdir(transcripts, { recursive: true });
+  async function writeTranscript(sessionId: string, cwd: string): Promise<string> {
+    const filePath = path.join(transcripts, `${sessionId}.jsonl`);
+    await writeFile(filePath, JSON.stringify({ sessionId, cwd }) + '\n');
+    return filePath;
+  }
+
+  const agentWorktree = path.join(projectsHome, 'example-review');
+  const allowedWorktree = path.join(projectsHome, 'BinanceGate-md-latency');
+  const existingActive = '/tmp/existing-active';
+  const existingArchived = '/workspace/existing-archived';
+
+  await withIsolatedDatabase(async () => {
+    projectsDb.createProjectPath(existingActive, 'Active project');
+    projectsDb.updateProjectIsStarred(existingActive, true);
+    projectsDb.createProjectPath(existingArchived, 'Archived project');
+    projectsDb.updateProjectIsArchived(existingArchived, true);
+    const existingRows = [existingActive, existingArchived].map((cwd) => projectsDb.getProjectPath(cwd));
+
+    const observedPaths = [
+      [agentWorktree, 1],
+      ['/data/tmp/reviews/.hidden/project', 1],
+      ['/tmp/reviews/project', 1],
+      [allowedWorktree, 0],
+      ['/workspace/ordinary-project', 0],
+    ] as const;
+    const pathsToScan = [...observedPaths.map(([cwd]) => cwd), existingActive, existingArchived];
+    for (const [index, cwd] of pathsToScan.entries()) {
+      await writeTranscript(`session-${index}`, cwd);
+    }
+
+    const synchronizer = new ClaudeSessionSynchronizer();
+    assert.equal(await synchronizer.synchronize(), pathsToScan.length);
+    for (const [cwd, archiveState] of observedPaths) {
+      assert.equal(projectsDb.getProjectPath(cwd)?.isArchived, archiveState, cwd);
+    }
+    assert.deepEqual([existingActive, existingArchived].map((cwd) => projectsDb.getProjectPath(cwd)), existingRows);
+
+    const archivedProject = projectsDb.getProjectPath(agentWorktree);
+    assert.ok(archivedProject);
+    restoreArchivedProject(archivedProject.project_id);
+    const restored = { ...archivedProject, isArchived: 0 };
+    assert.deepEqual(projectsDb.getProjectPath(agentWorktree), restored);
+
+    // Reopen the same database, as the server does after a restart.
+    closeConnection();
+    await initializeDatabase();
+    assert.equal(await new ClaudeSessionSynchronizer().synchronize(), pathsToScan.length);
+    assert.deepEqual(projectsDb.getProjectPath(agentWorktree), restored);
+    assert.equal(projectsDb.getProjectPath('/tmp/reviews/project')?.isArchived, 1);
+    assert.deepEqual([existingActive, existingArchived].map((cwd) => projectsDb.getProjectPath(cwd)), existingRows);
+
+    process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE = JSON.stringify({
+      patterns: ['/workspace/agent-*/**'],
+      allowedPaths: ['/workspace/agent-allow/project/'],
+    });
+    const customPaths = [
+      ['/workspace/agent-scan/project', 1],
+      ['/workspace/agent-allow/project', 0],
+      ['/tmp/new-with-custom-patterns', 0],
+    ] as const;
+    for (const [index, [cwd, archiveState]] of customPaths.entries()) {
+      const transcript = await writeTranscript(`custom-${index}`, cwd);
+      assert.ok(await synchronizer.synchronizeFile(transcript));
+      assert.equal(projectsDb.getProjectPath(cwd)?.isArchived, archiveState, cwd);
+    }
+
+    process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE = '{"patterns":[]}';
+    const disabledPath = '/tmp/archive-disabled';
+    await synchronizer.synchronizeFile(await writeTranscript('disabled', disabledPath));
+    assert.equal(projectsDb.getProjectPath(disabledPath)?.isArchived, 0);
+
+    const warn = t.mock.method(console, 'warn', () => {});
+    process.env.CLOUDCLI_PROJECT_AUTO_ARCHIVE = '{"patterns":false}';
+    const fallbackPath = '/tmp/archive-fallback';
+    await synchronizer.synchronizeFile(await writeTranscript('fallback', fallbackPath));
+    assert.equal(projectsDb.getProjectPath(fallbackPath)?.isArchived, 1);
+    assert.equal(warn.mock.callCount(), 1);
+  });
+});
+
 // extractSessionTitle — tested via synchronizeFile
 // ---------------------------------------------------------------------------
 
