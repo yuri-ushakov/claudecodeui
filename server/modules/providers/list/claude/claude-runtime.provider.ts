@@ -398,8 +398,10 @@ export function buildClaudeSdkEnv(hostEnv: NodeJS.ProcessEnv = process.env): Nod
   };
 }
 
-function mapCliOptionsToSDK(options: AnyRecord = {}) {
-  const { providerSessionId, cwd, toolsSettings, permissionMode, effort, resumeAnchorId, resumeFromScratch } = options;
+export function mapCliOptionsToSDK(options: AnyRecord = {}) {
+  const {
+    providerSessionId, cwd, toolsSettings, permissionMode, effort, resumeAnchorId, resumeFromScratch, enforcePermissionMode,
+  } = options;
 
   const sdkOptions: AnyRecord = {};
 
@@ -418,7 +420,10 @@ function mapCliOptionsToSDK(options: AnyRecord = {}) {
     sdkOptions.cwd = cwd;
   }
 
-  if (permissionMode && permissionMode !== 'default') {
+  // A chat turn's 'default' means "whatever the user's settings say", so it is left unset and the SDK applies
+  // permissions.defaultMode. A caller that explicitly asked for a mode (the Agent API) gets exactly that mode,
+  // including 'default', so a user-level bypass setting cannot silently skip the approvals it asked for.
+  if (permissionMode && (permissionMode !== 'default' || enforcePermissionMode === true)) {
     sdkOptions.permissionMode = permissionMode;
   }
 
@@ -428,7 +433,7 @@ function mapCliOptionsToSDK(options: AnyRecord = {}) {
     skipPermissions: false
   };
 
-  if (settings.skipPermissions && permissionMode !== 'plan') {
+  if (settings.skipPermissions && !enforcePermissionMode && permissionMode !== 'plan') {
     sdkOptions.permissionMode = 'bypassPermissions';
   }
 
@@ -598,6 +603,27 @@ function releaseHeldSession(sessionId: string) {
     }
   }
   held.releaseInput?.();
+}
+
+// Retire by instance so an older process cannot remove its replacement's entry.
+function retireHeldProcess(session: HeldClaudeSession): void {
+  const entry = getSession(session.sessionKey);
+  if (entry?.instance === session.instance) {
+    entry.releaseInput?.();
+    removeSession(session.sessionKey);
+  }
+  session.close();
+}
+
+// Context clearing detaches the old transcript even when the CLI is idle.
+function discardSessionContext(sessionId: string): void {
+  const entry = getSession(sessionId);
+  if (entry?.held) {
+    retireHeldProcess(entry.held);
+  } else if (entry) {
+    releaseHeldSession(sessionId);
+    removeSession(sessionId);
+  }
 }
 
 /**
@@ -1360,20 +1386,6 @@ export async function queryClaudeSDK(
     }
   };
 
-  // A held process this turn cannot use is ended here, explicitly and by
-  // instance: its registry entry goes only if it is still its own, so a
-  // process that has already been replaced cannot take its replacement's
-  // entry with it. Doing this before `addSession` also keeps `addSession`
-  // from sending the old process an interrupt it can no longer answer.
-  const retireHeldProcess = (session: HeldClaudeSession) => {
-    const entry = getSession(session.sessionKey);
-    if (entry?.instance === session.instance) {
-      entry.releaseInput?.();
-      removeSession(session.sessionKey);
-    }
-    session.close();
-  };
-
   // One line per turn on how the process was chosen, so a device switch or
   // a settings change that costs a process can be read off the log. Written
   // once the process is known, so the line carries its pid: in the field that
@@ -1553,7 +1565,7 @@ export async function queryClaudeSDK(
     // request takes the permission round trip so it reaches every attached tab,
     // survives a refresh and raises a notification. There is no timeout here:
     // the server keeps its own, and an abort arrives through the signal.
-    // An unattended run (the agent API, commit-message generation) has nobody to
+    // An unattended run (commit-message generation or an unattended agent API turn) has nobody to
     // show the form to. One-shot runs leave the callback unset; a held process
     // keeps a callback that reads the latest turn mode and declines immediately.
     if (heldSession || !options.unattended) {
@@ -2215,16 +2227,56 @@ export function listClaudeSDKBackgroundWork(): Array<{ sessionId: string; tasks:
  * Stops one outstanding background task through the SDK, which then emits a
  * `task_notification` with status `stopped` — the same event that drops the
  * task from the tracker and settles its card.
+ *
+ * The CLI acknowledges `stop_task` even when it stops nothing (seen with a
+ * Monitor task, CLI 2.1.318), so the stop only counts once the task has left
+ * the tracker; otherwise this throws and the user hears the stop failed.
  * @param {string} sessionId - Session identifier
  * @param {string} taskId - The task's `task_id` as reported on `task_started`
+ * @param {number} confirmMs - How long to wait for the task to settle
  * @returns {Promise<boolean>} False when no live process is tracking the task
  */
-export async function stopClaudeSDKTask(sessionId: string, taskId: string) {
+// A repeated ✕ joins the stop under way instead of sending stop_task again.
+const pendingTaskStops = new Map<string, Promise<boolean>>();
+
+/** Providers uses this to stop a tracked task and confirm that it settled. */
+export function stopClaudeSDKTask(sessionId: string, taskId: string, confirmMs = 5000): Promise<boolean> {
+  const key = `${sessionId}\u0000${taskId}`;
+  const pending = pendingTaskStops.get(key);
+  if (pending) return pending;
+  const stop = runClaudeSDKTaskStop(sessionId, taskId, confirmMs)
+    .finally(() => pendingTaskStops.delete(key));
+  pendingTaskStops.set(key, stop);
+  return stop;
+}
+
+async function runClaudeSDKTaskStop(sessionId: string, taskId: string, confirmMs: number): Promise<boolean> {
   const session = getSession(sessionId);
-  if (!session || !backgroundWork.has(sessionId, taskId)) {
+  const stopTask = session?.instance?.stopTask;
+  if (!session || !stopTask || !backgroundWork.has(sessionId, taskId)) {
     return false;
   }
-  await session.instance.stopTask!(taskId);
+  // Not awaited: the CLI may answer late or never, and the task leaving the
+  // tracker is what counts, so one deadline covers both waits.
+  let answered = false;
+  let failed = false;
+  let failure: unknown;
+  stopTask.call(session.instance, taskId).then(
+    () => { answered = true; },
+    (error: unknown) => { answered = true; failed = true; failure = error; },
+  );
+  const deadline = Date.now() + confirmMs;
+  while (backgroundWork.has(sessionId, taskId)) {
+    if (failed) {
+      throw failure;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(answered
+        ? `Claude Code acknowledged the stop, but background task "${taskId}" is still running.`
+        : `Claude Code did not answer the stop of background task "${taskId}".`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   return true;
 }
 
@@ -2430,6 +2482,7 @@ async function askSideQuestion(
 export const claudeRuntime = {
   run: queryClaudeSDK,
   abort: abortClaudeSDKSession,
+  discardSessionContext,
   permissions: {
     resolve: resolveToolApproval,
     listPending: getPendingApprovalsForSession,
