@@ -11,7 +11,9 @@ async function main() {
   const nativeId = args[args.indexOf('--resume') + 1];
   const prompt = args[args.indexOf('-p') + 1];
   const file = process.env.AGY_TEST_TRANSCRIPT!;
-  const plannerUsage = { input_tokens: 1000, cache_read_tokens: 2000, output_tokens: 300 };
+  const plannerUsage = process.env.AGY_TEST_STREAM_ONLY
+    ? { input_tokens: 150_000, cache_read_tokens: 30_000, output_tokens: 500 }
+    : { input_tokens: 1000, cache_read_tokens: 2000, output_tokens: 300 };
   const line = (value: object) => console.log(JSON.stringify(value));
   const disk = (value: object) => appendFileSync(file, JSON.stringify(value) + '\n');
   line({ event: 'init', conversation_id: nativeId, init: { model: 'fixture-model' } });
@@ -34,11 +36,17 @@ async function main() {
     });
     const post = JSON.parse(hook).injectSteps?.[0]?.systemMessage?.systemMessage;
     if (post) disk({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', content: post });
-    disk({ type: 'PLANNER_RESPONSE', status: 'DONE', model: 'fixture-model', response: 'ok', ...plannerUsage });
+    disk({
+      type: 'PLANNER_RESPONSE', status: 'DONE', model: 'fixture-model', response: 'ok',
+      ...(process.env.AGY_TEST_STREAM_ONLY ? {} : plannerUsage),
+    });
     line({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: plannerUsage } });
     line({ event: 'step_update', step_update: {
       step_type: 'agent_response', state: 'DONE', subagent_id: 'sub-agent',
       usage: { input_tokens: 998_000, output_tokens: 12 },
+    } });
+    line({ event: 'step_update', step_update: {
+      step_type: 'agent_response', state: 'DONE', step_index: 9, text_delta: 'ok',
     } });
   }
   line({ event: 'result', result: { conversation_id: nativeId, status: 'SUCCESS', usage: {

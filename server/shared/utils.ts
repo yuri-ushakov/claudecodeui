@@ -26,6 +26,7 @@ import type {
   ApiSuccessShape,
   AppErrorOptions,
   CliVersionProbe,
+  ContextCompaction,
   NormalizedMessage,
   ProviderCurrentActiveModel,
   ProviderModelsDefinition,
@@ -1662,6 +1663,7 @@ export const SIDE_CONVERSATION_BOUNDARY_PROMPT = "Side conversation boundary.\n\
 /**
  * Runs a hook or compaction child without a shell. Timeout/cancellation terminates
  * the owned process group, including descendants left behind by its leader.
+ * onSpawn can persist process ownership before stdin is sent; a throw stops the child.
  * The consumer must bound any stdout it retains. Stderr is drained privately.
  */
 export function runOwnedProcess(
@@ -1673,10 +1675,11 @@ export function runOwnedProcess(
     input?: string;
     timeout: number;
     signal: AbortSignal;
+    onSpawn?(pid: number): void;
     onOutput(chunk: Buffer): void;
   },
 ): Promise<{ exitCode: number | null; interrupted: 'TIMEOUT' | 'CANCELLED' | null }> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (options.signal.aborted) {
       resolve({ exitCode: null, interrupted: 'CANCELLED' });
       return;
@@ -1686,8 +1689,10 @@ export function runOwnedProcess(
     const child = spawnOwnedChild(executable, args, { cwd, env, detached: processGroup, stdio: 'pipe' });
     let interrupted: 'TIMEOUT' | 'CANCELLED' | null = null;
     let escalation: ReturnType<typeof setTimeout> | null = null;
+    let groupPoll: ReturnType<typeof setInterval> | null = null;
     let closed = false;
     let exitCode: number | null = null;
+    let spawnFailure: { error: unknown } | null = null;
 
     const send = (killSignal: NodeJS.Signals) => {
       try {
@@ -1699,9 +1704,28 @@ export function runOwnedProcess(
     };
     const finish = () => {
       if (!closed || escalation) return;
+      if (groupPoll) clearInterval(groupPoll);
       clearTimeout(deadline);
       signal.removeEventListener('abort', abort);
+      if (spawnFailure) {
+        reject(spawnFailure.error);
+        return;
+      }
       resolve({ exitCode, interrupted });
+    };
+    const cancelEscalationIfExited = () => {
+      if (!escalation) return;
+      if (processGroup && child.pid) {
+        try {
+          process.kill(-child.pid, 0);
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+        }
+      }
+      clearTimeout(escalation);
+      escalation = null;
+      finish();
     };
     const interrupt = (reason: 'TIMEOUT' | 'CANCELLED') => {
       if (interrupted) return;
@@ -1719,13 +1743,30 @@ export function runOwnedProcess(
     child.stdout.on('data', onOutput);
     child.stderr.resume();
     child.stdin.on('error', () => {});
-    child.stdin.end(input);
     child.on('error', () => {});
     child.on('close', (code) => {
       closed = true;
       exitCode = code;
+      cancelEscalationIfExited();
+      if (escalation) groupPoll = setInterval(cancelEscalationIfExited, 25);
       finish();
     });
+    try {
+      if (child.pid) options.onSpawn?.(child.pid);
+    } catch (error) {
+      spawnFailure = { error };
+      interrupt('CANCELLED');
+    }
+    child.stdin.end(spawnFailure ? undefined : input);
   });
+}
+
+/** Providers uses this projection in live events, metadata and history for the same journal row. */
+export function compactionPostStatus(operation: ContextCompaction): string {
+  if (!operation.hasHooks) return 'skipped';
+  if (operation.phase === 'completed') return 'delivered';
+  if (operation.phase === 'cancelled') return 'discarded';
+  if (operation.delivery) return 'awaiting_receipt';
+  return operation.postPayload ? 'ready' : operation.boundary ? 'pending' : 'waiting';
 }
 // ---------------------------

@@ -729,3 +729,38 @@ test('compact HTTP admission accepts and coalesces request IDs without stopping 
     }
   });
 });
+
+test('the recovery endpoint acknowledges only the identified uncertainty once the writer is gone', async (t) => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const adapter = providerRegistry.resolveProvider('antigravity').compaction!;
+    const liveness = t.mock.method(adapter, 'hasLiveWriter', async () => true);
+    sessionsDb.createAppSession('compact-recovery', 'antigravity', workspacePath);
+    sessionsDb.assignProviderSessionId('compact-recovery', 'native-recovery');
+    const journal = contextCompactionsDb.accept({
+      id: 'uncertain-operation', nonce: 'fixture', appSessionId: 'compact-recovery', provider: 'antigravity',
+      target: { cwd: workspacePath, nativeId: 'native-recovery', transcriptPath: '/tmp/transcript', model: null,
+        effort: null, permissionMode: null },
+      epoch: 0, trigger: 'manual', sourceTurn: null, phase: 'uncertain', sequence: 0,
+      nativeCursor: null, boundary: null, code: 'COMPACT_RESTART_UNCERTAIN', hasHooks: false,
+      streamConfirmed: false, postAttempts: 0, postPayload: null, delivery: null, retryAt: 0,
+      rearmed: false, updatedAt: Date.now(),
+    })!;
+    const url = `${baseUrl}/api/providers/sessions/native-recovery/compact/recovery`;
+    const send = (body: object) => fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const body = { action: 'resolve-uncertain', compactionId: journal.id };
+    assert.equal((await send({ ...body, action: 'invalid' })).status, 400);
+    assert.equal((await send({ ...body, compactionId: 'different-operation' })).status, 409);
+    assert.equal((await send(body)).status, 409);
+    assert.equal(chatRunRegistry.blocksCompactionTurn('compact-recovery'), true);
+    liveness.mock.mockImplementation(async () => false);
+    const recovered = await send(body);
+    assert.equal(recovered.status, 202);
+    assert.deepEqual((await recovered.json() as { data: unknown }).data, {
+      sessionId: 'compact-recovery', compactionId: journal.id, phase: 'uncertain', code: 'COMPACT_UNCERTAINTY_ACKNOWLEDGED',
+    });
+    assert.equal(chatRunRegistry.blocksCompactionTurn('compact-recovery'), false);
+    assert.equal(contextCompactionsDb.epoch('compact-recovery'), 0);
+  });
+});

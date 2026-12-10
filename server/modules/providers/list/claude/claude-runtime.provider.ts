@@ -21,10 +21,12 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { ElicitationRequest, ElicitationResult, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
 import {
-  appendFilesInputTag,
-  buildClaudeUserContent,
-  normalizeImageDescriptors
-} from '@/shared/image-attachments.js';
+  createNotificationEvent,
+  notifyBackgroundWorkCompleted,
+  notifyRunFailed,
+  notifyRunStopped,
+  notifyUserIfEnabled
+} from '@/modules/notifications/index.js';
 import {
   HeldClaudeSession,
   endsTurn,
@@ -36,23 +38,19 @@ import {
   CLAUDE_PREDEFINED_MODELS,
   CLAUDE_ULTRACODE_EFFORT
 } from '@/modules/providers/list/claude/claude-models.provider.js';
-import { resolveClaudeCodeExecutablePath } from '@/shared/claude-cli-path.js';
 import { askClaudeSideQuestion } from '@/modules/providers/list/claude/claude-side-question.provider.js';
-import {
-  createNotificationEvent,
-  notifyBackgroundWorkCompleted,
-  notifyRunFailed,
-  notifyRunStopped,
-  notifyUserIfEnabled
-} from '@/modules/notifications/index.js';
-import { sessionHistoryCache } from '@/modules/providers/services/session-history-cache.service.js';
 import {
   contextUsageSample,
   getReportedClaudeContextWindow,
   rememberClaudeContextWindow
 } from '@/modules/providers/services/provider-token-usage.service.js';
-import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
-import { BG_WAIT_CEILING_MS as HELD_BG_WAIT_CEILING_MS } from './claude-hold-ceilings.js';
+import { sessionHistoryCache } from '@/modules/providers/services/session-history-cache.service.js';
+import { resolveClaudeCodeExecutablePath } from '@/shared/claude-cli-path.js';
+import {
+  appendFilesInputTag,
+  buildClaudeUserContent,
+  normalizeImageDescriptors
+} from '@/shared/image-attachments.js';
 import type {
   AnyRecord,
   BackgroundTaskSummary,
@@ -63,6 +61,9 @@ import type {
   SideQuestionSink,
   SideQuestionOutcome,
 } from '@/shared/types.js';
+import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
+
+import { BG_WAIT_CEILING_MS as HELD_BG_WAIT_CEILING_MS } from './claude-hold-ceilings.js';
 
 // The notifications module is still JavaScript, and its defaults (`dedupeKey = null`)
 // infer as the only accepted types; this states the shape callers really pass.

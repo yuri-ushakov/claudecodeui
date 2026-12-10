@@ -14,7 +14,10 @@ export { sliceTailPage } from './utils.js';
 
 // Session persistence uses canonical path normalization and fork/history metadata.
 export { normalizeProjectPath } from './utils.js';
+// Providers runs compaction CLI and project hooks with bounded process ownership.
+export { runOwnedProcess } from './utils.js';
 export type { SessionForkAncestor } from './types.js';
 
 // Database, Providers and WebSocket share the compact journal and usage contracts.
 export type { CompactionCursor, CompactionRequest, ContextCompaction, ContextCompactionAdapter, ContextUsageSample, SessionCompactionMetadata } from './types.js';
+export { compactionPostStatus } from './utils.js';

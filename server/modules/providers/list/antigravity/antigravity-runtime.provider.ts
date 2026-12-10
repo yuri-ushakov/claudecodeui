@@ -8,7 +8,7 @@ import {
   createCompleteMessage,
   createNormalizedMessage,
 } from '@/shared/index.js';
-import type { AnyRecord, ContextUsageSample, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/index.js';
+import type { AnyRecord, ContextCompaction, ContextUsageSample, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/index.js';
 
 import {
   antigravityContextUsage, antigravityLegacyBudget, isAntigravityMainResponse, readAntigravityContextUsage,
@@ -17,7 +17,7 @@ import {
 import {
   antigravityAfter, antigravityCompaction, antigravityCursor, buildAntigravityArgs, getAntigravityTranscriptPath,
 } from './antigravity-compaction.provider.js';
-import { settleAntigravityPost, stageAntigravityPost } from './antigravity-post-handoff.js';
+import { releaseUnstartedAntigravityPost, settleAntigravityPost, stageAntigravityPost } from './antigravity-post-handoff.js';
 
 type ActiveAntigravitySession = {
   child: ChildProcess;
@@ -103,8 +103,7 @@ async function queryAntigravity(
   const transcriptPath = providerSessionId ? getAntigravityTranscriptPath(providerSessionId) : null;
   const startCursor = transcriptPath ? await antigravityCursor(transcriptPath) : null;
   const version = await antigravityCompaction.probe();
-  let post = sessionId && runId
-    ? await stageAntigravityPost(sessionId, providerSessionId, runId, workingDirectory) : null;
+  let post: ContextCompaction | null = null;
   const usage: { latest: ContextUsageSample | null } = { latest: null };
   let matchedConversation = !providerSessionId;
 
@@ -136,38 +135,80 @@ async function queryAntigravity(
     );
   };
 
-  if (ws.isCurrentRun && !ws.isCurrentRun()) {
-    if (post) await settleAntigravityPost(post, true);
+  const reportFailure = (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    const runError = typeof code === 'string'
+      ? new Error(`Antigravity process error (${code})`)
+      : error instanceof Error ? error : new Error(String(error));
+    console.error('[Antigravity] Error:', runError);
+    if (!errorSurfaced) {
+      sendMessage(ws, createNormalizedMessage({
+        kind: 'error', content: runError.message, sessionId: activeSid(), provider: 'antigravity',
+      }));
+    }
+    sendMessage(ws, createCompleteMessage({ provider: 'antigravity', sessionId: activeSid(), exitCode: 1 }));
+    notifyRunFailed({
+      userId: ws?.userId || null,
+      provider: 'antigravity',
+      sessionId: sessionId || capturedSessionId || null,
+      sessionName: sessionSummary,
+      error: runError,
+    });
+  };
+
+  if (ws.isCurrentRun?.() === false) return;
+
+  let child: ChildProcess | undefined;
+  try {
+    if (sessionId && runId) {
+      post = await stageAntigravityPost(sessionId, providerSessionId, runId, workingDirectory);
+    }
+    if (ws.isCurrentRun?.() === false) {
+      if (post) await releaseUnstartedAntigravityPost(post);
+      return;
+    }
+    const args = buildAntigravityArgs({
+      prompt: promptWithFiles, workingDirectory, resolvedModel, effort,
+      permissionMode, providerSessionId, additionalDirectories,
+    });
+    child = spawn('agy', args, {
+      cwd: workingDirectory,
+      env: {
+        ...process.env,
+        CLOUDCLI_AGY_POST_FILE: post?.delivery?.path,
+        CLOUDCLI_AGY_POST_RUN_ID: post?.delivery?.runId,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (post?.delivery && child.pid) {
+      const registered = contextCompactionsDb.update(post, { delivery: { ...post.delivery, pid: child.pid } });
+      if (!registered) throw new Error('COMPACT_POST_LEASE_CHANGED');
+      post = registered;
+    }
+  } catch (error) {
+    if (child?.pid) {
+      const exit = new Promise<void>((resolve) => child!.once('close', resolve));
+      child.on('error', () => {});
+      child.stdout?.resume();
+      child.stderr?.resume();
+      child.kill('SIGKILL');
+      await exit;
+      if (post) await settleAntigravityPost(post, true).catch(() => {});
+    } else if (post) {
+      await releaseUnstartedAntigravityPost(post).catch(() => {});
+    }
+    reportFailure(error);
     return;
   }
-
-  const args = buildAntigravityArgs({
-    prompt: promptWithFiles, workingDirectory, resolvedModel, effort,
-    permissionMode, providerSessionId, additionalDirectories,
-  });
-
-  const env = {
-    ...process.env,
-    CLOUDCLI_AGY_POST_FILE: post?.delivery?.path,
-    CLOUDCLI_AGY_POST_RUN_ID: post?.delivery?.runId,
-  };
-  const child = spawn('agy', args, {
-    cwd: workingDirectory,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  if (post?.delivery && child.pid) {
-    post = contextCompactionsDb.update(post, { delivery: { ...post.delivery, pid: child.pid } }) ?? post;
-  }
+  const runningChild = child;
   let settleRuntime!: () => void;
   const settled = new Promise<void>((resolve) => { settleRuntime = resolve; });
   const registerSession = (id: string | null) => {
-    if (!id || activeAntigravitySessions.get(id)?.child === child) {
+    if (!id || activeAntigravitySessions.get(id)?.child === runningChild) {
       return;
     }
     activeAntigravitySessions.set(id, {
-      child,
+      child: runningChild,
       settled,
       status: 'running',
       startedAt: new Date().toISOString(),
@@ -177,11 +218,11 @@ async function queryAntigravity(
   registerSession(sessionKey());
 
   const stderrChunks: string[] = [];
-  child.stderr?.on('data', (chunk: Buffer) => {
+  runningChild.stderr?.on('data', (chunk: Buffer) => {
     stderrChunks.push(chunk.toString('utf8'));
   });
 
-  const rl = readline.createInterface({ input: child.stdout! });
+  const rl = readline.createInterface({ input: runningChild.stdout! });
 
   const handleLine = (rawLine: string) => {
     const trimmed = rawLine.trim();
@@ -277,9 +318,10 @@ async function queryAntigravity(
         }
 
         if (state === 'DONE' && matchedConversation && isAntigravityMainResponse(su)) {
-          usage.latest = antigravityContextUsage(su.usage ?? null, {
+          const next = antigravityContextUsage(su.usage ?? null, {
             model: activeModel ?? null, version, providerSessionId: activeSid(), contextEpoch,
           }, 'agy.stream', new Date().toISOString());
+          if (next.used !== null) usage.latest = next;
         }
         return;
       }
@@ -384,8 +426,8 @@ async function queryAntigravity(
   try {
     await new Promise<void>((resolve, reject) => {
       rl.on('line', handleLine);
-      child.on('error', reject);
-      child.on('close', (code) => {
+      runningChild.on('error', reject);
+      runningChild.on('close', (code) => {
         rl.close();
         flushActiveStream();
         const key = sessionKey();
@@ -414,7 +456,7 @@ async function queryAntigravity(
           const rows = await antigravityAfter(transcriptPath, startCursor);
           if (rows) sample = readAntigravityContextUsage(rows.map(({ entry }) => JSON.stringify(entry)).join('\n'), {
             model: activeModel ?? null, version, providerSessionId: activeSid(), contextEpoch, hasCompaction: false,
-          });
+          }).sample;
         }
         sample ??= antigravityContextUsage(null, {
           model: activeModel ?? null, version, providerSessionId: activeSid(), contextEpoch,
@@ -477,39 +519,14 @@ async function queryAntigravity(
       });
     }
   } catch (error) {
-    if (post) await settleAntigravityPost(post, !child.pid).catch(() => {});
-    const runError = error instanceof Error ? error : new Error(String(error));
-    console.error('[Antigravity] Error:', runError);
-    if (!errorSurfaced) {
-      sendMessage(
-        ws,
-        createNormalizedMessage({
-          kind: 'error',
-          content: runError.message,
-          sessionId: capturedSessionId || sessionId || null,
-          provider: 'antigravity',
-        }),
-      );
+    if (post) {
+      await (runningChild.pid ? settleAntigravityPost(post, false) : releaseUnstartedAntigravityPost(post)).catch(() => {});
     }
-    sendMessage(
-      ws,
-      createCompleteMessage({
-        provider: 'antigravity',
-        sessionId: capturedSessionId || sessionId || null,
-        exitCode: 1,
-      }),
-    );
-    notifyRunFailed({
-      userId: ws?.userId || null,
-      provider: 'antigravity',
-      sessionId: sessionId || capturedSessionId || null,
-      sessionName: sessionSummary,
-      error: runError,
-    });
+    reportFailure(error);
   } finally {
     const key = sessionKey();
     const current = key ? activeAntigravitySessions.get(key) : undefined;
-    if (current?.child === child && current.status !== 'aborted') current.status = 'completed';
+    if (current?.child === runningChild && current.status !== 'aborted') current.status = 'completed';
     settleRuntime();
   }
 }

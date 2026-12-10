@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 
 import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import { appendFilesInputTag, parseFilesInputTag } from '@/shared/image-attachments.js';
+import { compactionPostStatus } from '@/shared/index.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import type {
   AnyRecord,
@@ -281,7 +282,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
     const messages: NormalizedMessage[] = [];
     const operations = contextCompactionsDb.confirmed(sessionId).filter((operation) =>
       operation.target.nativeId === providerSessionId && operation.target.transcriptPath === transcriptPath);
-    const contextUsage = readAntigravityContextUsage(rawText, {
+    const { sample: contextUsage, legacyCounts } = readAntigravityContextUsage(rawText, {
       providerSessionId, model: row?.model ?? null, version: await antigravityCompaction.probe(),
       contextEpoch: contextCompactionsDb.epoch(sessionId), hasCompaction: operations.length > 0,
     });
@@ -333,7 +334,10 @@ export class AntigravitySessionsProvider implements IProviderSessions {
         if (operation) {
           messages.push(createNormalizedMessage({
             id: operation.id, sessionId, timestamp, provider: PROVIDER, kind: 'text', role: 'assistant', content: 'Compacted',
-            compact: { id: operation.id, phase: 'done', trigger: operation.trigger, source: 'agy.transcript' },
+            compact: {
+              id: operation.id, phase: 'done', trigger: operation.trigger, source: 'agy.transcript',
+              postHookStatus: compactionPostStatus(operation), error: operation.code,
+            },
           }));
         }
         continue;
@@ -414,7 +418,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
       limit: requestedLimit,
       contextUsage,
       ...(contextUsage.used !== null ? {
-        tokenUsage: { ...contextUsage, ...antigravityLegacyBudget(contextUsage, row?.model ?? null) },
+        tokenUsage: { ...contextUsage, ...antigravityLegacyBudget(contextUsage, row?.model ?? null), ...legacyCounts },
       } : {}),
     };
   }

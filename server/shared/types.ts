@@ -1963,8 +1963,9 @@ export type ContextCompactionAdapter = {
   cursor(file: string): Promise<CompactionCursor | null>;
   probe(): Promise<string | null>;
   verifiedWindow(version: string, model: string | null): number | null;
+  hasLiveWriter(operation: ContextCompaction): Promise<boolean>;
   recoverPost(operation: ContextCompaction): Promise<void>;
-  run(target: CompactionTarget, signal: AbortSignal): Promise<CompactionExecution>;
+  run(target: CompactionTarget, signal: AbortSignal, onSpawn?: (pid: number) => void): Promise<CompactionExecution>;
   boundary(target: CompactionTarget, cursor: CompactionCursor, limit?: number): Promise<CompactionBoundary | null>;
   supportsPost(root: string): Promise<boolean>;
 };
@@ -1986,6 +1987,8 @@ export type ContextCompaction = {
   code: string | null;
   hasHooks: boolean;
   streamConfirmed: boolean;
+  /** Process group of the native compact writer when its PID was persisted. */
+  writerPid?: number;
   postAttempts: number;
   postPayload: string | null;
   delivery: { runId: string; cursor: CompactionCursor; path: string; pid?: number } | null;
@@ -2001,6 +2004,8 @@ export type SessionCompactionMetadata = {
   reason: string | null;
   mode: 'in-place' | 'unavailable';
   acceptsArguments: false;
+  autoAvailable: boolean;
+  autoReason: string | null;
   autoThreshold: number | null;
   operation: { id: string; phase: CompactionPhase; code: string | null; postStatus: string } | null;
 };

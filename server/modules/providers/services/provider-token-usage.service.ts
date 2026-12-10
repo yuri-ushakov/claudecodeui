@@ -508,7 +508,7 @@ export function createProviderTokenUsageService(
         const tail = dependencies.fileExists(transcriptPath)
           ? await dependencies.readTextFileTail(transcriptPath, 256 * 1024).catch(() => null)
           : null;
-        const sample = readAntigravityContextUsage(tail?.content ?? '', {
+        const { sample } = readAntigravityContextUsage(tail?.content ?? '', {
           version, providerSessionId, model: session.model, contextEpoch: dependencies.getContextEpoch(sessionId),
           hasCompaction: dependencies.getAntigravityCompaction(sessionId, providerSessionId),
         });
@@ -686,7 +686,7 @@ export function isAntigravityMainResponse(entry: AnyRecord): boolean {
 export function readAntigravityContextUsage(
   transcript: string,
   position: AntigravityUsagePosition & { hasCompaction: boolean },
-): ContextUsageSample {
+) {
   const lines = transcript.split('\n');
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     if (!lines[i].trim()) continue;
@@ -700,10 +700,20 @@ export function readAntigravityContextUsage(
     if (entry.type !== 'PLANNER_RESPONSE' || !isAntigravityMainResponse(entry)) continue;
     if (entry.status && entry.status !== 'DONE') break;
     if (position.model && entry.model && position.model !== entry.model) break;
-    return antigravityContextUsage(
+    const sample = antigravityContextUsage(
       entry, { ...position, model: entry.model ?? position.model }, 'agy.transcript', entry.created_at ?? null,
     );
+    return {
+      sample,
+      legacyCounts: sample.used === null ? null : {
+        inputTokens: entry.input_tokens as number,
+        outputTokens: entry.output_tokens as number,
+        cacheReadTokens: (entry.cache_read_tokens ?? 0) as number,
+      },
+    };
   }
   const unknown = antigravityContextUsage(null, position, 'agy.transcript', null);
-  return position.hasCompaction ? { ...unknown, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' } : unknown;
+  const sample: ContextUsageSample = position.hasCompaction
+    ? { ...unknown, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' } : unknown;
+  return { sample, legacyCounts: null };
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { unlinkSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
@@ -24,6 +25,8 @@ import type {
   WorkflowAgentActivity,
 } from '@/shared/index.js';
 import { AppError, createNormalizedMessage, sliceTailPage } from '@/shared/index.js';
+
+import { contextCompactionService } from './context-compaction.service.js';
 
 /**
  * Sends a sidebar delta after an archive/delete/restore has been written.
@@ -131,9 +134,9 @@ function buildCloudCliSessionName(initialMessage: string): string {
 /**
  * Removes one file if it exists.
  */
-async function removeFileIfExists(filePath: string): Promise<boolean> {
+function removeFileIfExists(filePath: string): boolean {
   try {
-    await fsp.unlink(filePath);
+    unlinkSync(filePath);
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -711,17 +714,7 @@ export const sessionsService = {
     }
 
     const { runtime, sessionSynchronizer } = providerRegistry.resolveProvider(provider);
-    const assertIdle = () => {
-      const hasBackgroundWork = (runtime.listBackgroundWork?.() ?? [])
-        .some((entry) => entry.sessionId === sessionId);
-      if (chatRunRegistry.isProcessing(sessionId) || chatRunRegistry.blocksInterruption(sessionId) || hasBackgroundWork) {
-        throw new AppError('Wait for the session to finish, or stop it, before clearing its context.', {
-          code: 'SESSION_BUSY',
-          statusCode: 409,
-        });
-      }
-    };
-    assertIdle();
+    const busyMessage = 'Wait for the session to finish, or stop it, before clearing its context.';
 
     // A session cleared seconds after a turn may not have been indexed yet,
     // and the transcript path is what the earlier conversation is read back
@@ -729,6 +722,7 @@ export const sessionsService = {
     // on the row before the row lets go of it. Best effort: the indexer also
     // records the path when it meets the file later.
     if (session.provider_session_id && !session.jsonl_path) {
+      await contextCompactionService.prepareSessionMutation(sessionId, true, busyMessage);
       try {
         await sessionSynchronizer.synchronize(new Date(session.created_at));
       } catch (error) {
@@ -736,8 +730,9 @@ export const sessionsService = {
       }
     }
 
-    assertIdle();
-    const cleared = sessionsDb.clearProviderSessionContext(sessionId);
+    const cleared = await contextCompactionService.mutateIdleSession(
+      sessionId, true, busyMessage, () => sessionsDb.clearProviderSessionContext(sessionId),
+    );
     if (cleared) {
       runtime.discardSessionContext?.(sessionId);
       // The cached transcript is the one the session just left.
@@ -787,27 +782,17 @@ export const sessionsService = {
     providerRegistry.resolveProvider(targetProvider);
 
     const { runtime: oldRuntime, sessionSynchronizer: oldSync } = providerRegistry.resolveProvider(currentProvider);
-    const assertIdle = () => {
-      const hasBackgroundWork = (oldRuntime.listBackgroundWork?.() ?? [])
-        .some((entry) => entry.sessionId === sessionId);
-      if (chatRunRegistry.isProcessing(sessionId) || chatRunRegistry.blocksInterruption(sessionId) || hasBackgroundWork) {
-        throw new AppError('Wait for the session to finish, or stop it, before switching providers.', {
-          code: 'SESSION_BUSY',
-          statusCode: 409,
-        });
-      }
-    };
-    assertIdle();
+    const busyMessage = 'Wait for the session to finish, or stop it, before switching providers.';
+    const changesProvider = currentProvider !== targetProvider;
 
-    if (currentProvider !== targetProvider && session.provider_session_id && !session.jsonl_path) {
+    if (changesProvider && session.provider_session_id && !session.jsonl_path) {
+      await contextCompactionService.prepareSessionMutation(sessionId, true, busyMessage);
       try {
         await oldSync.synchronize(new Date(session.created_at));
       } catch (error) {
         console.warn(`[Sessions] Could not index session ${sessionId} before switching provider:`, error);
       }
     }
-
-    assertIdle();
 
     const targetCapabilities = providerCapabilitiesService.getProviderCapabilities(targetProvider);
     const requestedPerm = input.permissionMode ?? null;
@@ -819,11 +804,13 @@ export const sessionsService = {
       ? candidatePerm
       : targetCapabilities.defaultPermissionMode;
 
-    const result = sessionsDb.switchProviderSessionContext(sessionId, targetProvider, {
-      model: input.model ?? null,
-      effort: input.effort ?? null,
-      permissionMode: resolvedPermissionMode,
-    });
+    const result = await contextCompactionService.mutateIdleSession(sessionId, changesProvider, busyMessage,
+      () => sessionsDb.switchProviderSessionContext(sessionId, targetProvider, {
+        model: input.model ?? null,
+        effort: input.effort ?? null,
+        permissionMode: resolvedPermissionMode,
+      }),
+    );
     if (!result) {
       throw new AppError(`Session "${sessionId}" was not found.`, {
         code: 'SESSION_NOT_FOUND',
@@ -1029,8 +1016,9 @@ export const sessionsService = {
       });
     }
 
-    if (chatRunRegistry.blocksInterruption(sessionId)) {
-      throw new AppError('Wait for compaction to settle before archiving or deleting this session.', {
+    const busyMessage = 'Wait for compaction to settle before archiving or deleting this session.';
+    if (!options.force && chatRunRegistry.blocksInterruption(sessionId)) {
+      throw new AppError(busyMessage, {
         code: 'SESSION_BUSY', statusCode: 409,
       });
     }
@@ -1045,24 +1033,20 @@ export const sessionsService = {
       };
     }
 
-    let removedFromDisk = false;
-    if (options.deletedFromDisk) {
-      // Every file the conversation has lived in, not just the one the row
-      // points at now: editing a message on a provider that rewinds by
-      // branching moves the session onto a copy and leaves the earlier
-      // transcript behind. Deleting only the current one would leave the
-      // replaced turns on disk, and unreachable through the app.
-      const transcripts = [
-        ...(session.jsonl_path ? [session.jsonl_path] : []),
-        ...sessionsDb.getSupersededTranscriptPaths(sessionId),
-      ];
-      for (const transcript of transcripts) {
-        removedFromDisk = (await removeFileIfExists(transcript)) || removedFromDisk;
+    const { deleted, removedFromDisk } = await contextCompactionService.mutateIdleSession(sessionId, true, busyMessage, () => {
+      let removedFromDisk = false;
+      if (options.deletedFromDisk) {
+        // Keep the idle check and unlink in the same turn so recovery cannot
+        // reopen writing to a transcript being removed.
+        const current = sessionsDb.getSessionById(sessionId)?.jsonl_path;
+        const transcripts = [...(current ? [current] : []), ...sessionsDb.getSupersededTranscriptPaths(sessionId)];
+        for (const transcript of transcripts) {
+          removedFromDisk = removeFileIfExists(transcript) || removedFromDisk;
+        }
       }
-    }
-
-    sessionsDb.clearSupersededProviderSessions(sessionId);
-    const deleted = sessionsDb.deleteSessionById(sessionId);
+      sessionsDb.clearSupersededProviderSessions(sessionId);
+      return { deleted: sessionsDb.deleteSessionById(sessionId), removedFromDisk };
+    });
     if (!deleted) {
       throw new AppError(`Session "${sessionId}" was not found.`, {
         code: 'SESSION_NOT_FOUND',

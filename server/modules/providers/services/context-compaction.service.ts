@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-import { contextCompactionsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { contextCompactionsDb, getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
+import { AppError, compactionPostStatus, createNormalizedMessage } from '@/shared/index.js';
 import type {
   CompactionRequest, ContextCompaction, ContextUsageSample, LLMProvider, SessionCompactionMetadata,
 } from '@/shared/index.js';
-import { AppError, createNormalizedMessage } from '@/shared/utils.js';
 
 import { providerRegistry } from '../provider.registry.js';
 
@@ -33,11 +33,12 @@ async function eligibility(session: Session) {
   if (session.isArchived || projectsDb.getProjectPath(policy.root)?.isArchived) {
     return { adapter, policy, reason: 'COMPACT_SESSION_ARCHIVED' };
   }
-  if (!await adapter.probe()) return { adapter, policy, reason: 'COMPACT_CLI_UNVERIFIED' };
+  const version = await adapter.probe();
+  if (!version) return { adapter, policy, reason: 'COMPACT_CLI_UNVERIFIED' };
   if (policy.hooks && !await adapter.supportsPost(policy.root)) {
     return { adapter, policy, reason: 'COMPACT_POST_TRANSPORT_UNAVAILABLE' };
   }
-  return { adapter, policy, reason: null };
+  return { adapter, policy, reason: null, version };
 }
 
 function requestRow(
@@ -60,13 +61,6 @@ function sameSegment(operation: ContextCompaction, session: Session | null | und
   return session?.provider_session_id === operation.target.nativeId && session?.provider === operation.provider;
 }
 
-function postStatus(operation: ContextCompaction): string {
-  if (!operation.hasHooks) return 'skipped';
-  if (operation.phase === 'completed') return 'delivered';
-  if (operation.delivery) return 'awaiting_receipt';
-  return operation.postPayload ? 'ready' : operation.boundary ? 'pending' : 'waiting';
-}
-
 function statusEvent(operation: ContextCompaction) {
   return createNormalizedMessage({
     id: operation.id,
@@ -78,13 +72,46 @@ function statusEvent(operation: ContextCompaction) {
       id: operation.id, trigger: operation.trigger, source: operation.boundary ? 'agy.transcript' : 'cloudcli',
       phase: operation.boundary ? 'done'
         : ['failed', 'uncertain', 'cancelled'].includes(operation.phase) ? 'failed' : 'running',
-      postHookStatus: postStatus(operation), error: operation.code,
+      postHookStatus: compactionPostStatus(operation), error: operation.code,
     },
   });
 }
 
-function uncertain(operation: ContextCompaction, code: string) {
-  return contextCompactionsDb.update(operation, { phase: 'uncertain', code, retryAt: Date.now() + BACKOFF });
+function uncertain(operation: ContextCompaction, code: string, writerExited = false) {
+  return contextCompactionsDb.update(operation, {
+    phase: 'uncertain', code, retryAt: Date.now() + BACKOFF,
+    writerPid: writerExited ? undefined : operation.writerPid,
+  });
+}
+
+function needsRecovery(operation: ContextCompaction | null): boolean {
+  return operation?.code === 'COMPACT_RESTART_UNCERTAIN'
+    || (operation?.phase === 'post_pending' && operation.postAttempts >= 3)
+    || (operation?.phase === 'post_ready' && operation.code === 'COMPACT_POST_UNCERTAIN');
+}
+
+function currentWriter(appId: string): boolean {
+  return chatRunRegistry.getRun(appId)?.status === 'running'
+    || providerRuntimeService.hasBackgroundWork(appId)
+    || providerRuntimeService.getPendingApprovalsForSession(appId).length > 0;
+}
+
+function unchanged(operation: ContextCompaction): boolean {
+  const latest = contextCompactionsDb.latest(operation.appSessionId);
+  return latest?.id === operation.id && latest.sequence === operation.sequence;
+}
+
+async function recoveryIdle(operation: ContextCompaction): Promise<boolean> {
+  return !currentWriter(operation.appSessionId)
+    && await providerRegistry.resolveProvider(operation.provider).compaction?.hasLiveWriter(operation) === false
+    && !currentWriter(operation.appSessionId) && unchanged(operation);
+}
+
+// Record the PID immediately after spawn. If persistence fails, the process runner stops its own child.
+function recordWriter(operation: ContextCompaction, pid: number): ContextCompaction {
+  const persisted = contextCompactionsDb.update(operation, { writerPid: pid });
+  if (!persisted) throw new Error('COMPACT_LEASE_CHANGED');
+  return persisted;
 }
 
 async function advance(operation: ContextCompaction, signal: AbortSignal): Promise<ContextCompaction | null> {
@@ -103,14 +130,17 @@ async function advance(operation: ContextCompaction, signal: AbortSignal): Promi
     if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled' });
     const intent = contextCompactionsDb.update(operation, { code: 'COMPACT_PRE_RUNNING' });
     if (!intent) return null;
-    const result = await runProjectCompactionHook(policy, 'preCompact', intent, signal);
+    let running = intent;
+    const result = await runProjectCompactionHook(policy, 'preCompact', intent, signal, undefined, (pid) => {
+      running = recordWriter(intent, pid);
+    });
     if (result.code || signal.aborted) {
-      return contextCompactionsDb.update(intent, {
+      return contextCompactionsDb.update(running, {
         phase: signal.aborted ? 'cancelled' : 'failed', code: result.code ?? 'COMPACT_CANCELLED',
-        retryAt: result.code === 'COMPACT_HOOK_TIMEOUT' ? Date.now() + BACKOFF : 0,
+        retryAt: result.code === 'COMPACT_HOOK_TIMEOUT' ? Date.now() + BACKOFF : 0, writerPid: undefined,
       });
     }
-    const preDone = contextCompactionsDb.update(intent, { phase: 'pre_done', code: null });
+    const preDone = contextCompactionsDb.update(running, { phase: 'pre_done', code: null, writerPid: undefined });
     if (!preDone) return null;
     operation = preDone;
   }
@@ -131,12 +161,15 @@ async function advance(operation: ContextCompaction, signal: AbortSignal): Promi
     if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled' });
     const intent = contextCompactionsDb.update(operation, { phase: 'executing', nativeCursor, target });
     if (!intent) return null;
-    const execution = await adapter.run(intent.target, signal);
+    let running = intent;
+    const execution = await adapter.run(intent.target, signal, (pid) => {
+      running = recordWriter(intent, pid);
+    });
     if (execution.code === 'COMPACT_CLI_UNVERIFIED') {
-      return contextCompactionsDb.update(intent, { phase: 'failed', code: execution.code });
+      return contextCompactionsDb.update(running, { phase: 'failed', code: execution.code });
     }
-    if (!execution.streamConfirmed) return uncertain(intent, execution.code ?? 'COMPACT_UNCERTAIN');
-    const streamed = contextCompactionsDb.update(intent, { streamConfirmed: true });
+    if (!execution.streamConfirmed) return uncertain(running, execution.code ?? 'COMPACT_UNCERTAIN', true);
+    const streamed = contextCompactionsDb.update(running, { streamConfirmed: true, writerPid: undefined });
     if (!streamed) return null;
     const boundary = await adapter.boundary(streamed.target, nativeCursor);
     if (!boundary) return uncertain(streamed, 'COMPACT_UNCERTAIN');
@@ -157,10 +190,15 @@ async function advance(operation: ContextCompaction, signal: AbortSignal): Promi
       postAttempts: operation.postAttempts + 1, code: 'COMPACT_POST_RUNNING',
     });
     if (!intent) return null;
-    const { code, payload } = await runProjectCompactionHook(policy, 'sessionStartCompact', intent, signal);
-    if (payload) return contextCompactionsDb.update(intent, { phase: 'post_ready', postPayload: payload, code: null });
-    return contextCompactionsDb.update(intent, {
-      code, retryAt: Date.now() + (POST_RETRY[intent.postAttempts - 1] ?? 0),
+    let running = intent;
+    const { code, payload } = await runProjectCompactionHook(policy, 'sessionStartCompact', intent, signal, undefined, (pid) => {
+      running = recordWriter(intent, pid);
+    });
+    if (payload) return contextCompactionsDb.update(running, {
+      phase: 'post_ready', postPayload: payload, code: null, writerPid: undefined,
+    });
+    return contextCompactionsDb.update(running, {
+      code, retryAt: Date.now() + (POST_RETRY[intent.postAttempts - 1] ?? 0), writerPid: undefined,
     });
   }
   return operation;
@@ -203,23 +241,88 @@ export const contextCompactionService = {
   async metadata(appSessionId: string): Promise<SessionCompactionMetadata> {
     const session = sessionsDb.getSessionById(appSessionId);
     if (!session) throw new AppError('Session was not found.', { code: 'SESSION_NOT_FOUND', statusCode: 404 });
-    const { adapter, policy, reason } = await eligibility(session);
+    const { adapter, policy, reason, version } = await eligibility(session);
     const latest = contextCompactionsDb.latest(appSessionId);
     const operation = latest && sameSegment(latest, session) ? latest : null;
-    const waiting = operation && (operation.retryAt > Date.now()
-      || operation.code === 'COMPACT_RESTART_UNCERTAIN' || operation.code === 'COMPACT_PRE_UNCERTAIN'
-      || operation.code === 'COMPACT_POST_UNCERTAIN');
-    const version = policy && adapter ? await adapter.probe() : null;
+    const waiting = operation && (operation.retryAt > Date.now() || needsRecovery(operation)
+      || operation.code === 'COMPACT_PRE_UNCERTAIN');
     const window = version && adapter ? adapter.verifiedWindow(version, session.model) : null;
+    const autoThreshold = policy ? compactionThreshold(policy.configured, window) : null;
+    const blocked = reason ?? (waiting ? operation?.code ?? 'COMPACT_RECOVERY_REQUIRED' : null);
+    const autoReason = blocked ?? (autoThreshold === null ? 'MODEL_WINDOW_UNVERIFIED' : null);
     return {
       optedIn: !!policy,
       available: reason === null && !waiting,
-      reason: reason ?? (operation?.phase === 'uncertain' || waiting ? operation?.code ?? null : null),
+      reason: blocked ?? (operation?.phase === 'uncertain' ? operation.code : null),
       mode: reason === null ? adapter!.mode : 'unavailable',
       acceptsArguments: false,
-      autoThreshold: policy ? compactionThreshold(policy.configured, window) : null,
-      operation: operation ? { id: operation.id, phase: operation.phase, code: operation.code, postStatus: postStatus(operation) } : null,
+      autoAvailable: autoReason === null,
+      autoReason,
+      autoThreshold,
+      operation: operation
+        ? { id: operation.id, phase: operation.phase, code: operation.code, postStatus: compactionPostStatus(operation) }
+        : null,
     };
+  },
+
+  /** Authenticated recovery for the exact journal row the operator inspected. */
+  async resolve(sessionId: string, operationId: string, action: 'retry-post' | 'resolve-uncertain') {
+    const session = lookup(sessionId);
+    if (!session) throw new AppError('Session was not found.', { code: 'SESSION_NOT_FOUND', statusCode: 404 });
+    const appId = session.session_id;
+    const operation = contextCompactionsDb.latest(appId);
+    const matches = operation?.id === operationId && sameSegment(operation, session) && (action === 'retry-post'
+      ? operation.phase === 'post_pending' && operation.postAttempts >= 3
+      : operation.code === 'COMPACT_RESTART_UNCERTAIN');
+    const unavailable = () => new AppError('Compaction recovery is unavailable.', {
+      code: 'COMPACT_RECOVERY_UNAVAILABLE', statusCode: 409,
+    });
+    if (shuttingDown || !matches || !await recoveryIdle(operation)) throw unavailable();
+    const boundary = action === 'resolve-uncertain' && operation.streamConfirmed && operation.nativeCursor
+      ? await providerRegistry.resolveProvider(operation.provider).compaction
+        ?.boundary(operation.target, operation.nativeCursor, RECOVERY_TAIL)
+      : null;
+    if (shuttingDown || currentWriter(appId) || !unchanged(operation)
+      || !sameSegment(operation, sessionsDb.getSessionById(appId))) {
+      throw unavailable();
+    }
+    const updated = contextCompactionsDb.update(operation, {
+      retryAt: 0, writerPid: undefined,
+      ...(action === 'retry-post' ? { postAttempts: 0, code: null }
+        : boundary ? { phase: 'compact_confirmed', boundary, code: null }
+          : { code: 'COMPACT_UNCERTAINTY_ACKNOWLEDGED' }),
+    });
+    if (!updated) throw unavailable();
+    void chatRunRegistry.requestSlotPass(appId, undefined, this.dispatch);
+    return { sessionId: appId, compactionId: updated.id, phase: updated.phase, code: updated.code };
+  },
+
+  /** Sessions can leave a fenced segment once its writer is gone. The returned check must run with the mutation. */
+  async prepareSessionMutation(appId: string, allowRecovery: boolean, message: string): Promise<() => void> {
+    const busy = () => new AppError(message, { code: 'SESSION_BUSY', statusCode: 409 });
+    if (currentWriter(appId)) throw busy();
+    const operation = chatRunRegistry.blocksInterruption(appId) ? contextCompactionsDb.latest(appId) : null;
+    if (operation && (!allowRecovery || !needsRecovery(operation) || !await recoveryIdle(operation))) throw busy();
+    return () => {
+      if (currentWriter(appId)) throw busy();
+      if (operation) {
+        if (!unchanged(operation) || !contextCompactionsDb.update(operation, {
+          phase: operation.phase === 'uncertain' ? 'uncertain' : 'cancelled',
+          code: 'COMPACT_CONTEXT_DISCARDED', postPayload: null, delivery: null, retryAt: 0, writerPid: undefined,
+        })) throw busy();
+      } else if (chatRunRegistry.blocksInterruption(appId)) {
+        throw busy();
+      }
+    };
+  },
+
+  /** Commits the session mutation and compaction cancellation before another slot can be granted. */
+  async mutateIdleSession<T>(appId: string, allowRecovery: boolean, message: string, mutate: () => T): Promise<T> {
+    const check = await this.prepareSessionMutation(appId, allowRecovery, message);
+    return getConnection().transaction(() => {
+      check();
+      return mutate();
+    })();
   },
 
   async considerAuto(appId: string, runId: string, model: string | null, usage: ContextUsageSample): Promise<void> {
@@ -227,15 +330,15 @@ export const contextCompactionService = {
     const session = sessionsDb.getSessionById(appId);
     if (!session?.provider_session_id || session.provider_session_id !== usage.providerSessionId
       || (session.model && session.model !== model)) return;
-    const { adapter, policy, reason } = await eligibility(session);
+    const { adapter, policy, reason, version } = await eligibility(session);
     const run = chatRunRegistry.getRun(appId);
     const current = sessionsDb.getSessionById(appId);
-    if (!adapter || !policy || reason || run?.id !== runId || run.status !== 'running'
+    if (!adapter || !policy || reason || !version || run?.id !== runId || run.status !== 'running'
       || !usage.sampledAt || !(Date.parse(usage.sampledAt) >= run.startedAt)
       || current?.model !== session.model || current?.provider_session_id !== session.provider_session_id
       || current.project_path !== session.project_path || current.isArchived
-      || usage.contextEpoch !== contextCompactionsDb.epoch(appId) || contextCompactionsDb.active(appId)) return;
-
+      || usage.contextEpoch !== contextCompactionsDb.epoch(appId) || contextCompactionsDb.active(appId)
+      || usage.window !== adapter.verifiedWindow(version, model)) return;
     const threshold = compactionThreshold(policy.configured, usage.window);
     if (threshold === null) return;
     const previous = contextCompactionsDb.latest(appId);
@@ -279,6 +382,8 @@ export const contextCompactionService = {
     if (operation.retryAt > Date.now() || operation.postAttempts >= 3
       || providerRuntimeService.hasBackgroundWork(appId)
       || providerRuntimeService.getPendingApprovalsForSession(appId).length > 0) return true;
+    if (operation.writerPid && (await providerRegistry.resolveProvider(operation.provider).compaction?.hasLiveWriter(operation)
+      || !unchanged(operation))) return true;
     const slot = chatRunRegistry.startRun({
       appSessionId: appId, provider: operation.provider, providerSessionId: operation.target.nativeId,
       connection: null, userId: null, compactionId: operation.id,
@@ -326,10 +431,15 @@ export const contextCompactionService = {
     for (const operation of contextCompactionsDb.pending()) {
       const adapter = providerRegistry.resolveProvider(operation.provider).compaction;
       if (operation.phase === 'executing') {
-        const boundary = operation.streamConfirmed && operation.nativeCursor && adapter
+        const writerAlive = await adapter?.hasLiveWriter(operation);
+        const boundary = !writerAlive && operation.streamConfirmed && operation.nativeCursor && adapter
           ? await adapter.boundary(operation.target, operation.nativeCursor, RECOVERY_TAIL) : null;
-        if (boundary) contextCompactionsDb.update(operation, { phase: 'compact_confirmed', boundary });
-        else uncertain(operation, operation.streamConfirmed ? 'COMPACT_UNCERTAIN' : 'COMPACT_RESTART_UNCERTAIN');
+        if (boundary) {
+          contextCompactionsDb.update(operation, { phase: 'compact_confirmed', boundary, writerPid: undefined });
+        } else {
+          uncertain(operation, writerAlive || !operation.streamConfirmed
+            ? 'COMPACT_RESTART_UNCERTAIN' : 'COMPACT_UNCERTAIN', !writerAlive);
+        }
       } else if (operation.phase === 'post_ready' && operation.delivery) {
         await adapter?.recoverPost(operation);
       } else if (operation.phase === 'requested' && operation.code === 'COMPACT_PRE_RUNNING') {

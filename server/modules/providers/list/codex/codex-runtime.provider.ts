@@ -14,6 +14,8 @@
 import { Codex } from '@openai/codex-sdk';
 import type { ModelReasoningEffort, Thread, ThreadOptions } from '@openai/codex-sdk';
 
+import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
+import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
 import {
   appendFilesInputTag,
   buildCodexInputItems,
@@ -21,13 +23,10 @@ import {
   createCompleteMessage,
   createNormalizedMessage,
 } from '@/shared/index.js';
-import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
 import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/index.js';
 // Not re-exported through the `@/shared/index.js` barrel yet (same seam the
 // Claude side-question provider already uses), so imported directly.
 import type { SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from '@/shared/types.js';
-
-import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
 
 import { codexContextUsage } from '../../services/provider-token-usage.service.js';
 

@@ -1045,6 +1045,21 @@ router.post(
   }),
 );
 
+router.post(
+  '/sessions/:sessionId/compact/recovery',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    const { compactionId, action } = req.body ?? {};
+    if (typeof compactionId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(compactionId)
+      || (action !== 'retry-post' && action !== 'resolve-uncertain') || Object.keys(req.body).length !== 2) {
+      throw new AppError('A valid compactionId and recovery action are required.', {
+        code: 'INVALID_COMPACTION_RECOVERY', statusCode: 400,
+      });
+    }
+    res.status(202).json(createApiSuccessResponse(await contextCompactionService.resolve(sessionId, compactionId, action)));
+  }),
+);
+
 router.get(
   '/sessions/:sessionId/token-usage',
   asyncHandler(async (req: Request, res: Response) => {
