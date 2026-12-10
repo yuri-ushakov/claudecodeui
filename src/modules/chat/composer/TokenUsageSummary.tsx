@@ -2,8 +2,11 @@ import { memo } from 'react';
 import { ActivityIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import type { ContextUsageSample, SessionCompactionMetadata } from '@/shared/types';
+
 type TokenUsageSummaryProps = {
   usage: Record<string, unknown> | null;
+  compaction?: SessionCompactionMetadata;
   onClick?: () => void;
 };
 
@@ -37,7 +40,7 @@ const readUsageNumber = (value: unknown) => {
  * Rendered by chat's ChatComposer to show the session's context-window usage
  * and open the detailed token breakdown on click.
  */
-function TokenUsageSummary({ usage, onClick }: TokenUsageSummaryProps) {
+function TokenUsageSummary({ usage, compaction, onClick }: TokenUsageSummaryProps) {
   const { t } = useTranslation();
   const breakdown =
     usage?.breakdown && typeof usage.breakdown === 'object'
@@ -45,22 +48,32 @@ function TokenUsageSummary({ usage, onClick }: TokenUsageSummaryProps) {
       : null;
   const inputTokens = readUsageNumber(usage?.inputTokens ?? breakdown?.input);
   const outputTokens = readUsageNumber(usage?.outputTokens ?? breakdown?.output);
-  const usedTokens = readUsageNumber(usage?.used) || inputTokens + outputTokens;
+  const context = usage?.contextUsage as ContextUsageSample | undefined;
+  const usedTokens = context
+    ? context.state === 'stale' ? null : context.used
+    : usage && (typeof usage.used === 'number' || breakdown)
+      ? readUsageNumber(usage.used) || inputTokens + outputTokens : null;
+  const pending = ['compact_confirmed', 'post_pending', 'post_ready'].includes(compaction?.operation?.phase ?? '');
+  const threshold = compaction?.autoThreshold ?? compaction?.configuredThreshold;
+  const degraded = compaction?.optedIn && !compaction.autoAvailable && usedTokens !== null
+    && threshold !== undefined && usedTokens >= threshold;
+  const label = pending ? t('chat:misc.compactPostPending') : degraded ? t('chat:misc.compactAutoUnavailable')
+    : usedTokens === null ? t('chat:misc.contextUsageUnknown') : t('chat:misc.tokensUsed', { count: usedTokens });
 
   return (
     <button
       type="button"
       onClick={onClick}
       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/70 bg-background/70 px-2 text-xs text-muted-foreground shadow-sm transition-colors hover:border-primary/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:gap-2 sm:px-2.5"
-      title={t('chat:misc.tokensUsed', { count: usedTokens })}
+      title={label}
       aria-label={t('chat:misc.showTokenUsage')}
     >
       <span className="hidden h-5 w-5 place-items-center rounded-md bg-primary/10 text-primary sm:grid">
         <ActivityIcon className="h-3.5 w-3.5" />
       </span>
-      <span className="font-medium text-foreground">{formatTokenCount(usedTokens)}</span>
-      <span className="hidden text-muted-foreground/70 sm:inline">
-        {t('chat:misc.tokensLabel', { count: usedTokens })}
+      <span className="font-medium text-foreground">{usedTokens === null ? '—' : formatTokenCount(usedTokens)}</span>
+      <span className={pending || degraded || usedTokens === null ? "text-muted-foreground/70" : "hidden text-muted-foreground/70 sm:inline"}>
+        {pending || degraded || usedTokens === null ? label : t('chat:misc.tokensLabel', { count: usedTokens })}
       </span>
     </button>
   );

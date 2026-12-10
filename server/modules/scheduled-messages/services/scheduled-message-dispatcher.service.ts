@@ -68,17 +68,19 @@ async function sendScheduled(sessionId: string, now: Date, runtime: ProviderRunt
   return 1;
 }
 
-async function sendWaiting(sessionId: string, now: Date, runtime: ProviderRuntimeGateway): Promise<number> {
+async function sendWaiting(
+  sessionId: string, runtime: ProviderRuntimeGateway, isCurrent: () => boolean, now?: Date,
+): Promise<number> {
   let sent = 0;
-  while (!chatRunRegistry.blocksCompactionTurn(sessionId)) {
+  while (isCurrent() && !chatRunRegistry.blocksCompactionTurn(sessionId)) {
     const queued = await sendQueued(sessionId, runtime);
     if (queued) {
       sent += queued;
       continue;
     }
     // A queued turn under an active lease keeps priority over due messages.
-    if (sessionDraftsDb.listQueuedMessages(sessionId).length > 0) break;
-    const scheduled = await sendScheduled(sessionId, now, runtime);
+    if (!isCurrent() || sessionDraftsDb.listQueuedMessages(sessionId).length > 0) break;
+    const scheduled = await sendScheduled(sessionId, now ?? new Date(), runtime);
     if (!scheduled) break;
     sent += scheduled;
   }
@@ -86,9 +88,9 @@ async function sendWaiting(sessionId: string, now: Date, runtime: ProviderRuntim
 }
 
 /** Drives the due-message source through the same keyed arbiter as the production poll. */
-export async function dispatchDueScheduledMessages(runtime: ProviderRuntimeGateway, now = new Date()): Promise<number> {
-  const counts = await Promise.all(scheduledMessagesDb.dueSessionIds(now).map((id) =>
-    chatRunRegistry.requestSlotPass(id, (sessionId) => sendWaiting(sessionId, now, runtime), contextCompactionService.dispatch)));
+export async function dispatchDueScheduledMessages(runtime: ProviderRuntimeGateway, now?: Date): Promise<number> {
+  const counts = await Promise.all(scheduledMessagesDb.dueSessionIds(now ?? new Date()).map((id) =>
+    chatRunRegistry.requestSlotPass(id, (sessionId, isCurrent) => sendWaiting(sessionId, runtime, isCurrent, now), contextCompactionService.dispatch)));
   return counts.reduce((sum, count) => sum + count, 0);
 }
 
@@ -108,7 +110,7 @@ export async function runDispatchPass(runtime: ProviderRuntimeGateway): Promise<
     ...scheduledMessagesDb.dueSessionIds(now),
   ]);
   await Promise.all([...ids].map((id) =>
-    chatRunRegistry.requestSlotPass(id, (sessionId) => sendWaiting(sessionId, now, runtime), contextCompactionService.dispatch)));
+    chatRunRegistry.requestSlotPass(id, (sessionId, isCurrent) => sendWaiting(sessionId, runtime, isCurrent), contextCompactionService.dispatch)));
 }
 
 /** Installs queued/scheduled candidates and starts the five-second catch-up poll. */
@@ -119,7 +121,7 @@ export function initializeScheduledMessageDispatcher(runtime: ProviderRuntimeGat
   };
   removeSlotSource = chatRunRegistry.installSlotSource(
     contextCompactionService.dispatch,
-    (sessionId) => sendWaiting(sessionId, new Date(), runtime),
+    (sessionId, isCurrent) => sendWaiting(sessionId, runtime, isCurrent),
     (sessionId) => sessionDraftsDb.listQueuedMessages(sessionId).length > 0
       || !!scheduledMessagesDb.nextDue(sessionId, new Date()),
   );

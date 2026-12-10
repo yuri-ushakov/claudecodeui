@@ -27,7 +27,9 @@ import {
   truncateSubagentActivity,
 } from '@/shared/utils.js';
 
-import { codexContextUsage } from '../../services/provider-token-usage.service.js';
+import { providerTokenUsageService } from '../../services/provider-token-usage.service.js';
+
+import { codexCompactMessage, createCodexCompactionReader } from './codex-rollout-compaction.js';
 
 const PROVIDER = 'codex';
 
@@ -1297,8 +1299,10 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
 
   const messages: AnyRecord[] = [];
   let tokenUsage: AnyRecord | null = null;
-  const position = { providerSessionId: session.provider_session_id, contextEpoch: contextCompactionsDb.epoch(sessionId) };
-  let contextUsage = codexContextUsage(null, position, null);
+  const operations = new Map(contextCompactionsDb.confirmed(sessionId)
+    .filter((operation) => operation.target.nativeId === session.provider_session_id)
+    .map((operation) => [operation.boundary!.key, operation]));
+  const readBoundary = createCodexCompactionReader();
 
   /** Call ids whose orchestration wrapper must never reach the transcript. */
   const ignoredToolCallIds = new Set<string>();
@@ -1352,6 +1356,8 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
       continue;
     }
 
+    const key = readBoundary(entry);
+    if (key) messages.push({ type: 'compaction', key, timestamp: entry.timestamp, operation: operations.get(key) });
     const payload = readObjectRecord(entry.payload);
     if (!payload) {
       continue;
@@ -1366,7 +1372,6 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
     if (entry.type === 'event_msg') {
       if (payload.type === 'token_count' && payload.info) {
         const info = payload.info as AnyRecord;
-        contextUsage = codexContextUsage(info, position, timestamp);
         if (info.total_token_usage) {
           const usage = info.total_token_usage as AnyRecord;
           tokenUsage = { used: usage.total_tokens || 0, total: info.model_context_window || 200000 };
@@ -1438,7 +1443,6 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
       }
 
       if (payload.type === 'context_compacted') {
-        messages.push({ type: 'status_note', timestamp, content: 'Context compacted' });
         continue;
       }
 
@@ -1900,6 +1904,7 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
   }
 
   messages.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
+  const contextUsage = (await providerTokenUsageService.getSessionTokenUsage(sessionId, true)).contextUsage;
   return { messages, tokenUsage: tokenUsage ?? undefined, contextUsage };
 }
 
@@ -2042,6 +2047,8 @@ export class CodexSessionsProvider implements IProviderSessions {
   private normalizeHistoryEntry(raw: AnyRecord, sessionId: string | null): NormalizedMessage[] {
     const ts = raw.timestamp || new Date().toISOString();
     const baseId = raw.uuid || generateMessageId('codex');
+
+    if (raw.type === 'compaction') return [codexCompactMessage(sessionId, raw.key, ts, raw.operation)];
 
     if (raw.type === 'status_note' && typeof raw.content === 'string') {
       return [createNormalizedMessage({

@@ -24,6 +24,7 @@ const SESSION: ProjectSession = { id: 'session-1' };
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 let queued: Map<string, StoredQueued>;
+let compacts: Record<string, unknown>[];
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -36,6 +37,10 @@ const fakeServer = async (url: RequestInfo | URL, init?: RequestInit): Promise<R
   const method = init?.method ?? 'GET';
   const body = init?.body && typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
 
+  if (path.endsWith('/api/providers/sessions/session-1/compact') && method === 'POST') {
+    compacts.push(body);
+    return json({ data: { phase: 'requested' } }, 202);
+  }
   if (path.includes('/api/assets/files')) {
     const form = init?.body instanceof FormData ? init.body : new FormData();
     const files = form.getAll('files') as File[];
@@ -110,6 +115,7 @@ const steerFrames = (sent: Array<Record<string, unknown>>) => sent.filter((frame
 
 beforeEach(async () => {
   queued = new Map();
+  compacts = [];
   resetChatDrafts();
   localStorage.clear();
   vi.stubGlobal('fetch', vi.fn(fakeServer));
@@ -225,12 +231,28 @@ test('a provider that cannot steer queues even when Steer is asked for', async (
   assert.equal(queued.get('session-1')?.content, 'after this');
 });
 
-test('a slash command is a turn of its own, so Steer queues it', async () => {
+test('busy compact goes through one endpoint from exact input and the menu', async () => {
   const { view, sent } = render();
   await steer(view, '/compact');
+  await act(async () => {
+    view.result.current.handleCommandSelect({ name: '/compact', description: '', namespace: 'builtin' }, 0, false);
+  });
 
-  assert.equal(steerFrames(sent).length, 0);
-  assert.equal(queued.get('session-1')?.content, '/compact');
+  assert.deepEqual(sent, []);
+  assert.equal(queued.size, 0);
+  assert.equal(compacts.length, 2);
+  assert.ok(compacts.every((request) => UUID_PATTERN.test(String(request.requestId))));
+});
+
+test('compact with an attachment preserves the composer and any existing queued message', async () => {
+  const { view, sent } = render();
+  await submit(view, 'saved follow-up');
+  await steer(view, '/compact', [new File(['keep'], 'notes.txt', { type: 'text/plain' })]);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(compacts, []);
+  assert.equal(queued.get('session-1')?.content, 'saved follow-up');
+  assert.equal(view.result.current.input, '/compact');
+  assert.equal(view.result.current.attachedFiles[0]?.name, 'notes.txt');
 });
 
 test('Steer chosen just as the turn ended sends the message as the next turn', async () => {

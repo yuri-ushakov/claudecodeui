@@ -19,5 +19,5 @@ export { runOwnedProcess } from './utils.js';
 export type { SessionForkAncestor } from './types.js';
 
 // Database, Providers and WebSocket share the compact journal and usage contracts.
-export type { CompactionCursor, CompactionRequest, ContextCompaction, ContextCompactionAdapter, ContextUsageSample, SessionCompactionMetadata } from './types.js';
+export type { CompactionCursor, CompactionExecution, CompactionRequest, ContextCompaction, ContextCompactionAdapter, ContextUsageSample, SessionCompactionMetadata } from './types.js';
 export { compactionPostStatus } from './utils.js';

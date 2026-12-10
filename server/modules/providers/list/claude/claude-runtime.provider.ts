@@ -20,6 +20,7 @@ import path from 'path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { ElicitationRequest, ElicitationResult, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
+import { contextCompactionsDb } from '@/modules/database/index.js';
 import {
   createNotificationEvent,
   notifyBackgroundWorkCompleted,
@@ -63,6 +64,7 @@ import type {
 } from '@/shared/types.js';
 import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
 
+import { claudeBoundaryKey } from './claude-compaction.provider.js';
 import { BG_WAIT_CEILING_MS as HELD_BG_WAIT_CEILING_MS } from './claude-hold-ceilings.js';
 
 // The notifications module is still JavaScript, and its defaults (`dedupeKey = null`)
@@ -1279,7 +1281,8 @@ export async function queryClaudeSDK(
   // starting a fresh one per message. The chat gateway resolves the tool
   // policy against the user's server-side preferences before the turn gets
   // here, so every device sees the same answer.
-  const keepSessionAlive = Boolean(options.toolsSettings?.keepSessionAlive);
+  const managedCompact = typeof options.managedCompact === 'function' ? options.managedCompact : null;
+  const keepSessionAlive = Boolean(options.toolsSettings?.keepSessionAlive || (managedCompact && getHeldSession(sessionKey()!)));
   // An edited message rewinds the conversation, and a rewind is a startup
   // option (`resume` + `resumeSessionAt`): only a fresh process can do it.
   const rewindsConversation = Boolean(options.resumeAnchorId || options.resumeFromScratch);
@@ -1479,7 +1482,9 @@ export async function queryClaudeSDK(
     // held session's writer relay rather than this one turn's writer.
     const previous = getHeldSession(sessionKey()!);
     const mismatches = previous && keepSessionAlive && !rewindsConversation ? previous.mismatches(fingerprint) : [];
-    const reusable = previous && keepSessionAlive && !rewindsConversation && previous.matches(fingerprint) ? previous : null;
+    const reusable = previous && keepSessionAlive && !rewindsConversation
+      && (previous.matches(fingerprint) || (managedCompact && previous.fingerprint.cwd === options.cwd)) ? previous : null;
+    if (managedCompact && previous && !reusable) throw new Error('The held session cannot compact in this working directory.');
     if (!reusable && sessionKey()) {
       if (previous) {
         // A held process this turn cannot continue on. It is ended for good:
@@ -1513,7 +1518,7 @@ export async function queryClaudeSDK(
       heldTurnReserved = true;
       queryInstance = reusable.instance;
       try {
-        await reusable.applyTurn({
+        if (!managedCompact) await reusable.applyTurn({
           model: sdkOptions.model,
           permissionMode: sdkOptions.permissionMode,
           allowedTools: sdkOptions.allowedTools,
@@ -1766,11 +1771,21 @@ export async function queryClaudeSDK(
       };
     }
     const servingQuery = queryInstance;
+    const usageStartedAt = Date.now();
+    const initialContext = sessionId && providerSessionId
+      ? await context.readContextUsage?.(sessionId, providerSessionId, 0).catch(() => null) : null;
+    let contextEpoch = initialContext?.contextEpoch ?? 0;
+    let afterBoundary = false;
+    let usageRevision = 0;
     logHeldDecision(heldDecision, previous, mismatches);
 
     // Track the query instance for abort capability
     if (sessionKey()) {
       addSession(sessionKey()!, queryInstance, ws, closeProcess, heldSession, steerIntoTurn);
+      if (managedCompact) {
+        const pid = processPid(queryInstance);
+        if (pid) options.managedCompactPid?.(pid);
+      }
     }
 
     // Settles a turn whose `result` has arrived: tells the client the turn is
@@ -1905,6 +1920,14 @@ export async function queryClaudeSDK(
       }
 
       // Transform and normalize message via adapter
+      managedCompact?.(message);
+      const boundary = claudeBoundaryKey(message);
+      if (boundary) {
+        contextEpoch += 1;
+        afterBoundary = true;
+        lastSentTokenBudget = null;
+        assistantBudgetSent = false;
+      }
       const transformedMessage = transformMessage(message);
       const sid = capturedSessionId || sessionId || null;
 
@@ -1956,20 +1979,40 @@ export async function queryClaudeSDK(
         // The reading stands; only the window it is measured against was wrong.
         tokenBudgetData = { ...(lastSentTokenBudget as TokenBudget), total: turnContextWindow };
       }
-      if (tokenBudgetData) {
-        if (message.type === 'assistant') {
-          assistantBudgetSent = true;
+      if (!managedCompact && message.type === 'assistant' && !message.parent_tool_use_id
+        && message.message?.model !== '<synthetic>' && tokenBudgetData?.used && sessionId && turnWriter.isCurrentRun?.()) {
+        const operation = contextCompactionsDb.active(sessionId);
+        if (operation?.phase === 'post_ready' && operation.provider === 'claude' && !operation.code
+          && operation.target.nativeId === capturedSessionId) {
+          contextCompactionsDb.update(operation, { phase: 'completed', nativeWriterPid: undefined });
+          sessionHistoryCache.invalidate(sessionId);
         }
-        lastSentTokenBudget = tokenBudgetData;
-        ws.send(createNormalizedMessage({
-          kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData,
-          contextUsage: contextUsageSample({
-            used: assistantBudgetSent ? tokenBudgetData.used || null : null,
-            window: reportedContextWindow ?? null, source: 'claude.sdk', sampledAt: new Date().toISOString(),
-            providerSessionId: capturedSessionId || providerSessionId || null, contextEpoch: 0,
-          }),
-          sessionId: capturedSessionId || sessionId || null, provider: 'claude',
+      }
+      if (tokenBudgetData || boundary) {
+        if (message.type === 'assistant' && tokenBudgetData) assistantBudgetSent = true;
+        if (tokenBudgetData) lastSentTokenBudget = tokenBudgetData;
+        const providerSession = capturedSessionId || providerSessionId || null;
+        const sample = contextUsageSample({
+          used: assistantBudgetSent && !afterBoundary ? tokenBudgetData?.used || null : null,
+          window: reportedContextWindow ?? null, source: 'claude.sdk', sampledAt: new Date().toISOString(),
+          providerSessionId: providerSession, contextEpoch,
+        });
+        const publish = (occupancy: typeof sample) => ws.send(createNormalizedMessage({
+          kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData ?? undefined,
+          contextUsage: occupancy, sessionId: capturedSessionId || sessionId || null, provider: 'claude',
         }));
+        if (boundary) publish({ ...sample, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' });
+        if (afterBoundary && sessionId && providerSession && context.readContextUsage) {
+          const revision = ++usageRevision;
+          void context.readContextUsage(sessionId, providerSession, usageStartedAt, mainThreadModel ?? undefined).then((canonical) => {
+            if (canonical && revision === usageRevision) {
+              contextEpoch = canonical.contextEpoch;
+              publish(canonical);
+            }
+          }).catch(() => {});
+        } else if (!boundary) {
+          publish(sample);
+        }
       }
 
       if (startsBackgroundWork(message)) {

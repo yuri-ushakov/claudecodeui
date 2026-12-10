@@ -57,6 +57,7 @@ type UseChatComposerStateArgs = {
   isLoading: boolean;
   processingSessions?: SessionActivityMap;
   canAbortSession: boolean;
+  compactOperationId?: string;
   tokenBudget: Record<string, unknown> | null;
   sendMessage: (message: unknown) => void;
   /** Whether the chat socket is currently open; a side-question ask while it is not would send nothing and leave the optimistic entry pending forever. */
@@ -265,6 +266,7 @@ export function useChatComposerState({
   isLoading,
   processingSessions,
   canAbortSession,
+  compactOperationId,
   tokenBudget,
   sendMessage,
   isConnected = true,
@@ -528,6 +530,42 @@ export function useChatComposerState({
     }, 0);
   }, [addMessage]);
 
+  // Retrying a failed HTTP exchange reuses its request ID until the server acknowledges it.
+  const compactRequestRef = useRef<{ sessionId: string; focus: string; requestId: string; sending: boolean } | null>(null);
+  const requestCompact = useCallback(async (focus: string, submittedText?: string, hasAttachments = attachedFiles.length > 0) => {
+    const sessionId = sessionKey;
+    if (!sessionId || hasAttachments || (focus && provider !== 'claude')) {
+      addMessage({ type: 'error', timestamp: Date.now(), content: t(
+        hasAttachments ? 'misc.compactAttachments' : focus ? 'misc.compactArguments' : 'misc.compactNeedsSession',
+      ) });
+      return;
+    }
+    let request = compactRequestRef.current;
+    if (request?.sessionId !== sessionId || request.focus !== focus) {
+      request = { sessionId, focus, requestId: crypto.randomUUID(), sending: false };
+      compactRequestRef.current = request;
+    }
+    if (request.sending) return;
+    request.sending = true;
+    const scope = draftScopeRef.current;
+    try {
+      const response = await api.compactSession(sessionId, { requestId: request.requestId, ...(focus ? { focus } : {}) });
+      if (!response.ok) throw new Error(t('misc.compactUnavailable'));
+      if (compactRequestRef.current === request) compactRequestRef.current = null;
+      if (submittedText !== undefined && scope === draftScopeRef.current && inputValueRef.current === submittedText) {
+        setInput('');
+        inputValueRef.current = '';
+        if (scope) writeDraftText(scope, '');
+      }
+    } catch {
+      if (sessionKeyRef.current === sessionId) {
+        addMessage({ type: 'error', timestamp: Date.now(), content: t('misc.compactUnavailable') });
+      }
+    } finally {
+      request.sending = false;
+    }
+  }, [addMessage, attachedFiles.length, provider, sessionKey, setInput, t]);
+
   const executeCommand = useCallback(
     async (command: SlashCommand, rawInput?: string, options?: { preserveInput?: boolean }) => {
       if (!command || !selectedProject) {
@@ -546,6 +584,10 @@ export function useChatComposerState({
           .trimStart()
           .match(new RegExp(`^${escapeRegExp(command.name)}(?=\\s|$)([\\s\\S]*)`));
         const rawArgs = commandMatch ? commandMatch[1].trim() : '';
+        if (command.name === '/compact') {
+          await requestCompact(rawArgs, commandMatch ? effectiveInput : undefined);
+          return;
+        }
         const args = rawArgs ? rawArgs.split(/\s+/) : [];
 
         // The `/api/commands/execute` context sends `projectId` now instead of
@@ -604,6 +646,7 @@ export function useChatComposerState({
       currentSessionId,
       handleBuiltInCommand,
       handleCustomCommand,
+      requestCompact,
       input,
       provider,
       selectedProject,
@@ -1196,6 +1239,16 @@ export function useChatComposerState({
         }
       }
 
+      if (!queuedSubmission && !submitOptions?.skipCommandInterception) {
+        const compact = currentInput.match(/^\/compact(?:\s+([\s\S]*))?$/);
+        if (compact) {
+          await requestCompact(compact[1]?.trim() ?? '', currentInput,
+            currentAttachments.length + previouslyUploadedAttachments.length > 0);
+          resetCommandMenuState();
+          return;
+        }
+      }
+
       // A turn is already in flight: stash this message instead of sending it.
       // Upload attached files now so the queued record contains durable image
       // descriptors that can be sent even if another session is open later.
@@ -1493,6 +1546,7 @@ export function useChatComposerState({
       currentSessionId,
       editingAnchorId,
       executeCommand,
+      requestCompact,
       isLoading,
       onSessionProcessing,
       onSessionEstablished,
@@ -1855,8 +1909,9 @@ export function useChatComposerState({
     sendMessage({
       type: 'chat.abort',
       sessionId: targetSessionId,
+      ...(compactOperationId ? { compactionId: compactOperationId } : {}),
     });
-  }, [canAbortSession, currentSessionId, selectedSession?.id, sendMessage]);
+  }, [canAbortSession, compactOperationId, currentSessionId, selectedSession?.id, sendMessage]);
 
   const handleGrantToolPermission = useCallback(
     (suggestion: { entry: string; toolName: string }) => {

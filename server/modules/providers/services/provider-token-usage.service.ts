@@ -9,6 +9,8 @@ import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import type { AnyRecord, ContextUsageSample } from '@/shared/index.js';
 import { AppError, getOpenCodeDatabasePath } from '@/shared/utils.js';
 
+import { claudeBoundaryKey } from '../list/claude/claude-compaction.provider.js';
+import { createCodexCompactionReader } from '../list/codex/codex-rollout-compaction.js';
 import { antigravityCompaction, getAntigravityTranscriptPath, isAntigravityCompactBoundary } from '../list/antigravity/antigravity-compaction.provider.js';
 
 type SessionRow = NonNullable<ReturnType<typeof sessionsDb.getSessionById>>;
@@ -197,45 +199,80 @@ async function findCodexSessionFile(
   return null;
 }
 
-/** Newest `token_count` snapshot in the given JSONL text, or null when it has none. */
+/** A native boundary discards occupancy until that context receives its own sample. */
+function afterNativeBoundary(sample: ContextUsageSample, boundary: AnyRecord): ContextUsageSample {
+  const timestamp = typeof boundary.timestamp === 'string' ? Date.parse(boundary.timestamp) : NaN;
+  return {
+    ...sample, contextEpoch: Number.isFinite(timestamp) ? Math.max(sample.contextEpoch + 1, timestamp) : sample.contextEpoch + 1,
+    used: null, sampledAt: null, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT',
+  };
+}
+
+/** Live, history and GET use the same ordered rollout window for occupancy and model identity. */
 function findCodexTokenUsage(
-  fileContent: string, position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'>,
+  fileContent: string, position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'> & { model?: string | null },
 ): TokenUsageResult | null {
-  const lines = fileContent.trim().split('\n');
-
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    try {
-      const entry = JSON.parse(lines[index]) as AnyRecord;
-      const tokenInfo = entry.type === 'event_msg' && entry.payload?.type === 'token_count'
-        ? entry.payload.info
-        : null;
-      if (!tokenInfo) {
-        continue;
+  let result: TokenUsageResult | null = null;
+  let sample = position ? codexContextUsage(null, position, null) : undefined;
+  let model: string | undefined;
+  let waitingForSample = false;
+  let activeTurn = false;
+  let pendingSample: ContextUsageSample | undefined;
+  const readBoundary = createCodexCompactionReader();
+  for (const line of fileContent.split('\n')) {
+    if (!line.trim()) continue;
+    let entry: AnyRecord;
+    try { entry = JSON.parse(line); } catch {
+      if (sample) sample = contextUsageSample({ ...sample, used: null, sampledAt: null });
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const event = entry.type === 'event_msg' ? entry.payload : null;
+    if (readBoundary(entry) && sample) {
+      sample = afterNativeBoundary(sample, entry);
+      waitingForSample = true;
+      pendingSample = undefined;
+    } else if (entry.type === 'turn_context' && typeof entry.payload?.model === 'string') {
+      if (sample && model && model !== entry.payload.model) {
+        sample = contextUsageSample({ ...sample, used: null, window: null, sampledAt: null });
+        pendingSample = undefined;
       }
+      model = entry.payload.model;
+    }
+    if (event?.type === 'task_started') {
+      activeTurn = true;
+      pendingSample = undefined;
+    } else if (event?.type === 'task_complete' || event?.type === 'turn_aborted') {
+      activeTurn = false;
+      if (event.type === 'task_complete' && pendingSample) sample = pendingSample;
+      pendingSample = undefined;
+    }
+    const info = event?.type === 'token_count' ? event.info : null;
+    if (!info) continue;
 
-      let inputTokens = 0;
-      let outputTokens = 0;
-      let totalTokens = 0;
-      if (tokenInfo.total_token_usage) {
-        inputTokens = readUsageNumber(tokenInfo.total_token_usage.input_tokens);
-        outputTokens = readUsageNumber(tokenInfo.total_token_usage.output_tokens);
-        totalTokens = readUsageNumber(tokenInfo.total_token_usage.total_tokens)
-          || inputTokens + outputTokens;
+    const inputTokens = readUsageNumber(info.total_token_usage?.input_tokens);
+    const outputTokens = readUsageNumber(info.total_token_usage?.output_tokens);
+    result = {
+      used: readUsageNumber(info.total_token_usage?.total_tokens) || inputTokens + outputTokens,
+      total: readUsageNumber(info.model_context_window) || 200_000,
+      inputTokens, outputTokens, breakdown: { input: inputTokens, output: outputTokens },
+    };
+    if (sample) {
+      const next = codexContextUsage(info, {
+        providerSessionId: sample.providerSessionId, contextEpoch: sample.contextEpoch,
+      }, entry.timestamp ?? null);
+      if (position?.model && model !== position.model) {
+        sample = contextUsageSample({ ...next, used: null, window: null, sampledAt: null, reason: 'MODEL_UNVERIFIED' });
+      } else if (activeTurn && !waitingForSample) {
+        pendingSample = next;
+      } else {
+        sample = next;
       }
-      return {
-        used: totalTokens,
-        total: readUsageNumber(tokenInfo.model_context_window) || 200_000,
-        inputTokens,
-        outputTokens,
-        breakdown: { input: inputTokens, output: outputTokens },
-        ...(position ? { contextUsage: codexContextUsage(tokenInfo, position, entry.timestamp ?? null) } : {}),
-      };
-    } catch {
-      // A provider may be writing the last JSONL line while this read happens.
+      waitingForSample = false;
     }
   }
-
-  return null;
+  if (!result && !sample) return null;
+  return { ...(result ?? emptyCodexTokenUsage()), ...(sample ? { contextUsage: sample } : {}) };
 }
 
 function emptyCodexTokenUsage(): TokenUsageResult {
@@ -271,12 +308,18 @@ export function summarizeClaudeTokenUsage(
   position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'>,
 ): TokenUsageResult {
   let sampledAt: string | null = null;
+  let sample = position ? contextUsageSample({
+    ...position, used: null, window: reportedContextWindow ?? null, sampledAt: null, source: 'claude.transcript',
+  }) : undefined;
+  let boundary = entries.length - 1;
+  while (boundary >= 0 && !claudeBoundaryKey(entries[boundary])) boundary -= 1;
+  if (boundary >= 0 && sample) sample = afterNativeBoundary(sample, entries[boundary]);
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let cacheCreationTokens = 0;
 
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
+  for (let index = entries.length - 1; index > boundary; index -= 1) {
     const entry = entries[index];
     // A subagent's turns report the subagent's context window, not this
     // conversation's; reading one makes the counter drop to the subagent's
@@ -334,10 +377,9 @@ export function summarizeClaudeTokenUsage(
     cacheCreationTokens,
     cacheTokens,
     breakdown: { input: inputTokens, output: outputTokens },
-    ...(position ? { contextUsage: contextUsageSample({
-      ...position, used: inputTokens + outputTokens || null, window: reportedContextWindow ?? null,
-      source: 'claude.transcript', sampledAt,
-    }) } : {}),
+    ...(sample ? { contextUsage: inputTokens + outputTokens
+      ? contextUsageSample({ ...sample, used: inputTokens + outputTokens, sampledAt, reason: undefined })
+      : sample } : {}),
   };
 }
 
@@ -430,15 +472,18 @@ export function createProviderTokenUsageService(
 
   return {
     /** Codex turn completion can only adopt a recent snapshot from its current indexed rollout. */
-    async readCurrentCodexContextUsage(sessionId: string, nativeId: string, startedAt: number): Promise<ContextUsageSample | null> {
+    async readCurrentCodexContextUsage(sessionId: string, nativeId: string, startedAt: number, model?: string): Promise<ContextUsageSample | null> {
       const session = dependencies.getSessionById(sessionId);
-      if (!session?.jsonl_path || session.provider_session_id !== nativeId || session.provider !== 'codex') return null;
+      if (!session?.jsonl_path || session.provider_session_id !== nativeId) return null;
       const tail = await dependencies.readTextFileTail(session.jsonl_path, 256 * 1024).catch(() => null);
       if (!tail) return null;
-      const sample = findCodexTokenUsage(tail.content, {
-        providerSessionId: nativeId, contextEpoch: dependencies.getContextEpoch(session.session_id),
-      })?.contextUsage;
-      return sample?.sampledAt && Date.parse(sample.sampledAt) >= startedAt ? sample : null;
+      const position = { providerSessionId: nativeId, contextEpoch: dependencies.getContextEpoch(session.session_id) };
+      const sample = session.provider === 'claude'
+        ? summarizeClaudeTokenUsage(parseClaudeUsageEntries(tail.content), dependencies.getClaudeContextWindow(),
+          dependencies.getReportedClaudeContextWindow(nativeId), position).contextUsage
+        : findCodexTokenUsage(tail.content, { ...position, model })?.contextUsage;
+      return sample?.state === 'stale' || (sample?.sampledAt && Date.parse(sample.sampledAt) >= startedAt)
+        ? sample : null;
     },
 
     /**
@@ -545,7 +590,7 @@ export function createProviderTokenUsageService(
         }
 
         const tail = await dependencies.readTextFileTail(sessionFilePath, TOKEN_USAGE_TAIL_BYTES);
-        const identity = includeContextUsage ? { ...position, providerSessionId } : undefined;
+        const identity = includeContextUsage ? { ...position, providerSessionId, model: session.model } : undefined;
         const tailUsage = findCodexTokenUsage(tail.content, identity);
         if (tailUsage || tail.isComplete) {
           return tailUsage ?? withUnknown(emptyCodexTokenUsage(), 'codex.rollout');
@@ -630,8 +675,11 @@ export function codexContextUsage(
   sampledAt: string | null,
 ): ContextUsageSample {
   const last = info?.last_token_usage;
-  const used = last?.total_tokens ?? (Number.isSafeInteger(last?.input_tokens) && Number.isSafeInteger(last?.output_tokens)
-    ? last.input_tokens + last.output_tokens : null);
+  const fallback = Number.isSafeInteger(last?.input_tokens) && last.input_tokens >= 0
+    && Number.isSafeInteger(last?.output_tokens) && last.output_tokens >= 0
+    ? last.input_tokens + last.output_tokens : null;
+  const total = last?.total_tokens ?? fallback;
+  const used = typeof total === 'number' && total > 0 ? total : null;
   return contextUsageSample({
     ...position, used, window: info?.model_context_window ?? null, source: 'codex.rollout', sampledAt,
   });

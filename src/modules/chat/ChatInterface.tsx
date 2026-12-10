@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownIcon } from 'lucide-react';
 
@@ -12,6 +12,7 @@ import { api } from '@/shared/api';
 import { writeSelectedProvider } from '@/shared/selectedProvider';
 import type {
   ChatMessage,
+  SessionCompactionMetadata,
   LLMProvider,
   Project,
   ProjectSession,
@@ -245,6 +246,9 @@ function ChatInterface({
     }
   }, [handleClearContext, t]);
 
+  const recentCompaction = chatMessages.slice().reverse().find((message) => message.compact?.operationId)?.compact;
+  const compactOperationId = recentCompaction?.phase === 'running' || recentCompaction?.postHookStatus === 'pending'
+    ? recentCompaction.operationId : undefined;
   const {
     input,
     setInput,
@@ -314,6 +318,7 @@ function ChatInterface({
     isLoading: isProcessing,
     processingSessions,
     canAbortSession,
+    compactOperationId,
     tokenBudget,
     sendMessage,
     isConnected,
@@ -348,6 +353,28 @@ function ChatInterface({
       }],
     });
   }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage]);
+
+  // Session details report durable compaction state on selection and after a run settles.
+  const [compactionDetails, setCompactionDetails] = useState<{ sessionId: string; value: SessionCompactionMetadata }>();
+  const compactionSessionId = selectedSession?.id ?? currentSessionId;
+  const hasContextUsage = Boolean(tokenBudget?.contextUsage);
+  useEffect(() => {
+    if (!compactionSessionId || !isActive || !hasContextUsage || isProcessing) return;
+    let active = true;
+    void (async () => {
+      try {
+        const response = await api.sessionDetails(compactionSessionId);
+        if (!response.ok || !active) return;
+        const payload = await response.json();
+        if (active && payload.data?.compaction) {
+          setCompactionDetails({ sessionId: compactionSessionId, value: payload.data.compaction });
+        }
+      } catch {
+        // Transcript boundaries and usage are independent of the capability lookup.
+      }
+    })();
+    return () => { active = false; };
+  }, [compactionSessionId, isActive, isProcessing, provider, hasContextUsage]);
 
   useChatRealtimeHandlers({
     isActive,
@@ -666,6 +693,7 @@ function ChatInterface({
           onSelectModel={handleSelectComposerModel}
           modelsLoading={providerModelsLoading}
           tokenBudget={tokenBudget}
+          compaction={compactionDetails?.sessionId === compactionSessionId ? compactionDetails?.value : undefined}
           onShowTokenUsage={showCostModal}
           onClearContext={supportsContextClearing && (currentSessionId || selectedSession?.id) ? handleClearContextClick : undefined}
           isEditingSentMessage={Boolean(editingAnchorId)}

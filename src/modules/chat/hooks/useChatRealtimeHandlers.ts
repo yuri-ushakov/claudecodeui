@@ -320,6 +320,9 @@ export function useChatRealtimeHandlers({
         sessionStore.appendRealtime(sid, msg as unknown as NormalizedMessage);
       }
 
+      const compact = (msg as unknown as NormalizedMessage).compact;
+      if (sid && compact?.operationId && compact.phase === 'running') onSessionProcessing?.(sid);
+
       // A user message on the live stream is a steered message the agent just
       // read (the turn's own prompt is never echoed); the composer drops its
       // card if it is one of its own.
@@ -429,11 +432,15 @@ export function useChatRealtimeHandlers({
         }
 
         case 'status': {
-          if (msg.text === 'token_budget' && msg.tokenBudget) {
+          if (msg.text === 'token_budget' && (msg.tokenBudget || msg.contextUsage)) {
             // The counter shows the viewed session's context; budgets from
             // other concurrently running sessions must not overwrite it.
-            if (sid === activeViewSessionId) {
-              setTokenBudget(msg.tokenBudget as Record<string, unknown>);
+            const budget = msg.contextUsage
+              ? { ...(msg.tokenBudget as object), contextUsage: msg.contextUsage }
+              : msg.tokenBudget as Record<string, unknown>;
+            if (sid) {
+              const merged = sessionStore.updateTokenUsage(sid, budget);
+              if (sid === activeViewSessionId) setTokenBudget(merged);
             }
           } else if (msg.text && sid) {
             onSessionProcessing?.(sid, {

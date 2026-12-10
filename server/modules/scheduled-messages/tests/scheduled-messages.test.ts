@@ -848,3 +848,72 @@ test('a session\'s next due message stays pending while its earlier send is goin
     assert.equal(await dispatchDueScheduledMessages(runtime), 0);
   });
 });
+
+test('B7b uses the newest source and clock when a message becomes due during a slot pass', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    sessionDraftsDb.appendQueuedMessage(userId, SESSION_ID, { content: 'first holder', attachments: [] });
+    const first = holdFirstRun();
+    const sent: string[] = [];
+    const oldSource = {
+      ...(createRuntime([]) as object),
+      run: async (_provider: string, command: string) => {
+        sent.push(command);
+        if (command === 'first holder') await first.run();
+      },
+    } as never;
+    const newSource = {
+      ...(createRuntime([]) as object),
+      run: async (_provider: string, command: string) => { sent.push('new source: ' + command); },
+    } as never;
+    const pass = runDispatchPass(oldSource);
+    try {
+      for (let i = 0; i < 50 && sent.length === 0; i += 1) await settle();
+      assert.deepEqual(sent, ['first holder']);
+      const dueAt = Date.now() + 35;
+      const row = scheduledMessagesDb.create({
+        userId, sessionId: SESSION_ID, content: 'newly due', options: {}, scheduledFor: new Date(dueAt),
+      });
+      assert.equal(scheduledMessagesDb.nextDue(SESSION_ID, new Date(dueAt - 1)), null);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, dueAt - Date.now() + 5)));
+      await runDispatchPass(newSource);
+      first.release();
+      await pass;
+      assert.deepEqual(sent, ['first holder', 'new source: newly due']);
+      assert.equal(scheduledMessagesDb.listForSession(userId, SESSION_ID).find(({ id }) => id === row.id)?.status, 'sent');
+    } finally {
+      first.release();
+      await pass;
+    }
+  });
+});
+
+test('B7b reads the clock again when the same source moves from queued to scheduled', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    sessionDraftsDb.appendQueuedMessage(userId, SESSION_ID, { content: 'holds the pass', attachments: [] });
+    const first = holdFirstRun();
+    const sent: string[] = [];
+    const runtime = {
+      ...(createRuntime([]) as object),
+      run: async (_provider: string, command: string) => {
+        sent.push(command);
+        if (command === 'holds the pass') await first.run();
+      },
+    } as never;
+    const pass = runDispatchPass(runtime);
+    try {
+      for (let i = 0; i < 50 && sent.length === 0; i += 1) await settle();
+      assert.deepEqual(sent, ['holds the pass']);
+      const dueAt = Date.now() + 35;
+      scheduledMessagesDb.create({
+        userId, sessionId: SESSION_ID, content: 'deadline crossed', options: {}, scheduledFor: new Date(dueAt),
+      });
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, dueAt - Date.now() + 5)));
+      first.release();
+      await pass;
+      assert.deepEqual(sent, ['holds the pass', 'deadline crossed']);
+    } finally {
+      first.release();
+      await pass;
+    }
+  });
+});

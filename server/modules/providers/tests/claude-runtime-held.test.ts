@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -15,7 +15,10 @@ import {
   queryClaudeSDK,
   resolveToolApproval,
 } from '@/modules/providers/list/claude/claude-runtime.provider.js';
-import type { AnyRecord, NormalizedMessage, ProviderRuntimeContext } from '@/shared/types.js';
+import type { AnyRecord, CompactionExecution, ContextCompaction, NormalizedMessage, ProviderRuntimeContext } from '@/shared/types.js';
+
+import { claudeCompaction } from '../list/claude/claude-compaction.provider.js';
+import { providerRuntimeService } from '../services/provider-runtime.service.js';
 
 /**
  * With "keep session alive" on, one CLI process serves every turn of a
@@ -724,5 +727,58 @@ test('hq: held MCP elicitation follows chat and unattended API turns in both dir
     await third;
     assert.equal(script.starts(), 1, 'changing elicitation policy never replaces the conversation process');
     assert.equal(script.released(), false);
+  });
+});
+
+test('managed Claude compact uses the retained SDK process and requires a boundary and successful post hook', async () => {
+  await withConversation('app-managed-claude', async ({ script, turn, sessionId, cwd, context }) => {
+    context.resolveProviderSessionId = () => NATIVE_ID;
+    const first = turn(createWriter());
+    await settle();
+    script.emit(init());
+    script.emit(say('first answer'));
+    script.emit(result());
+    await first;
+    assert.equal(script.starts(), 1);
+
+    const transcriptPath = path.join(cwd, 'test-transcript.jsonl');
+    await writeFile(transcriptPath, '{"type":"user"}\n');
+    const cursor = await claudeCompaction.cursor(transcriptPath);
+    assert.ok(cursor);
+    const operation: ContextCompaction = {
+      id: 'op', appSessionId: sessionId, provider: 'claude', epoch: 0, trigger: 'manual',
+      target: { nativeId: NATIVE_ID, cwd, transcriptPath, focus: 'keep the plan', model: null, effort: null, permissionMode: null },
+      sourceTurn: null, nonce: 'nonce', nativeCursor: cursor, boundary: null,
+      phase: 'executing', sequence: 0, code: null, hasHooks: true, streamConfirmed: false,
+      postAttempts: 0, postPayload: null, delivery: null, retryAt: 0, rearmed: false, updatedAt: Date.now(),
+    };
+    const run = providerRuntimeService.run;
+    providerRuntimeService.run = (_provider, command, options, writer) => queryClaudeSDK(command, options, writer, context);
+    try {
+      const hook = { type: 'system', hook_event: 'SessionStart', hook_name: 'SessionStart:compact', hook_id: 'post', session_id: NATIVE_ID };
+      const boundary = { type: 'system', subtype: 'compact_boundary', session_id: NATIVE_ID, uuid: 'native-boundary' };
+      const observations: CompactionExecution[] = [];
+      const compact = claudeCompaction.runManaged!(
+        operation, new AbortController().signal, createWriter(), () => {},
+        async (value) => { observations.push(value); },
+      );
+      await settle();
+      assert.equal(script.starts(), 1);
+      assert.match(JSON.stringify(script.stdin.at(-1)), /\/compact keep the plan/);
+      script.emit({ ...hook, subtype: 'hook_started' });
+      script.emit(boundary);
+      await appendFile(transcriptPath, JSON.stringify(boundary) + '\n');
+      script.emit({ ...hook, subtype: 'hook_response', outcome: 'success', exit_code: 0, stdout: 'private restore context' });
+      script.emit({ ...result(), is_error: false });
+      await compact;
+      assert.deepEqual(observations, [{
+        streamConfirmed: true, nativePostReady: true, boundaryKey: 'native-boundary', code: null,
+      }]);
+      assert.equal((await claudeCompaction.boundary(operation.target, cursor))?.key, 'native-boundary');
+      assert.equal(getHeldSession(sessionId)?.closed, false);
+      assert.equal(script.interrupts(), 0);
+    } finally {
+      providerRuntimeService.run = run;
+    }
   });
 });

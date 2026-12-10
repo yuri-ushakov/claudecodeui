@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { stat } from 'node:fs/promises';
 import readline from 'node:readline';
 
@@ -54,6 +55,12 @@ type JsonRpcLine = {
 };
 
 /** Handler for a notification the app-server sent us (never a reply). */
+type AppServerOptions = {
+  extraEnv?: NodeJS.ProcessEnv;
+  onSpawn?: (pid: number) => void;
+  args?: string[];
+};
+
 type NotificationHandler = (method: string, params: unknown) => void;
 
 /**
@@ -92,15 +99,19 @@ async function withAppServer<T>(
     onExit: (handler: (reason: string) => void) => () => void;
   }) => Promise<T>,
   signal?: AbortSignal,
+  options: AppServerOptions = {},
 ): Promise<T> {
+  signal?.throwIfAborted();
   // Resolved through the exported object, not a module-local function, so
   // tests can replace `codexAppServer.resolveCommand` with a fake app-server
   // script the same way they already replace `forkThread`.
   const launch = codexAppServer.resolveCommand();
-  const child = spawn(launch.command, [...launch.args, 'app-server'], {
-    env: launch.env,
+  const child = spawn(launch.command, [...launch.args, ...(options.args ?? []), 'app-server'], {
+    env: { ...launch.env, ...options.extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+
+  const closed = once(child, 'close').catch(() => []);
 
   // The server logs sandbox and skill warnings to stderr on every start. They
   // are not failures and drowning the app log in them helps nobody, so stderr
@@ -235,6 +246,7 @@ async function withAppServer<T>(
   signal?.addEventListener('abort', killOnAbort, { once: true });
 
   try {
+    if (child.pid) options.onSpawn?.(child.pid);
     // `capabilities` is deliberately empty. `thread/fork` with `lastTurnId` is
     // in the stable protocol; only `beforeTurnId` and the turn-listing methods
     // are gated behind `experimentalApi`, and neither is needed here.
@@ -246,7 +258,7 @@ async function withAppServer<T>(
 
     return await run({ call, onNotification, onExit });
   } catch (error) {
-    if (error instanceof AppError && exitReason) {
+    if (!options.onSpawn && error instanceof AppError && exitReason) {
       throw new AppError(`${error.message}${stderr ? ` — ${stderr.trim().split('\n').slice(-1)[0]}` : ''}`, {
         code: error.code,
         statusCode: error.statusCode,
@@ -256,9 +268,27 @@ async function withAppServer<T>(
   } finally {
     signal?.removeEventListener('abort', killOnAbort);
     reader.close();
+    child.stdin.end();
     child.kill();
+    if (options.onSpawn) {
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 2_000);
+      try { await closed; } finally { clearTimeout(killTimer); }
+    }
   }
 }
+
+type CompactThreadInput = {
+  threadId: string;
+  cwd: string;
+  path: string;
+  model?: string;
+  sandbox: string;
+  approvalPolicy: string;
+  config?: Record<string, unknown>;
+  signal: AbortSignal;
+  onSpawn: (pid: number) => void;
+  verifyHooks?: (response: unknown) => boolean;
+};
 
 /** Used by the Codex fork, sessions and runtime providers for forks, edits and side questions, which the SDK cannot express. */
 export const codexAppServer = {
@@ -279,6 +309,73 @@ export const codexAppServer = {
       });
     }
     return { command: cli.command, args: cli.commandArgs, env: createCodexProcessEnv(cli) };
+  },
+
+  /** Reads project hook metadata with the same CLI that will resume the thread. */
+  listHooks(cwd: string, signal: AbortSignal): Promise<unknown> {
+    return withAppServer(({ call }) => call('hooks/list', { cwds: [cwd] }), signal);
+  },
+
+  /** Keeps one loaded thread through compact confirmation and post item injection. */
+  withCompactThread(
+    input: CompactThreadInput,
+    run: (controls: { compactThread(): Promise<boolean>; injectItems(text: string): Promise<void> }) => Promise<void>,
+  ): Promise<void> {
+    const { threadId, cwd, model, sandbox, approvalPolicy, config, signal, onSpawn, verifyHooks } = input;
+    return withAppServer(async ({ call, onNotification, onExit }) => {
+      const resumed = await call('thread/resume', {
+        threadId, cwd, model, sandbox, approvalPolicy, config, excludeTurns: true,
+      }) as { thread?: { id?: string; path?: string; status?: { type?: string } } } | undefined;
+      if (resumed?.thread?.id !== threadId || resumed.thread.path !== input.path) throw new Error('COMPACT_THREAD_CHANGED');
+      if (resumed.thread.status?.type !== 'idle') throw new Error('COMPACT_NATIVE_BUSY');
+      if (verifyHooks && !verifyHooks(await call('hooks/list', { threadId }))) throw new Error('COMPACT_HOOKS_UNVERIFIED');
+
+      await run({
+        async compactThread() {
+          signal.throwIfAborted();
+          let turnId: string | undefined;
+          let itemComplete = false;
+          let acknowledge!: (confirmed: boolean) => void;
+          const terminal = new Promise<boolean>((resolve) => { acknowledge = resolve; });
+          const off = onNotification((method, params) => {
+            const note = params as {
+              threadId?: string; turnId?: string; turn?: { id?: string; status?: string }; item?: { type?: string };
+            } | undefined;
+            if (note?.threadId !== threadId) return;
+            if (method === 'turn/started') turnId = note.turn?.id;
+            if (method === 'item/completed' && turnId && note.turnId === turnId) {
+              if (note.item?.type === 'contextCompaction') itemComplete = true;
+            }
+            if (method === 'turn/completed' && turnId && note.turn?.id === turnId) {
+              acknowledge(itemComplete && note.turn.status === 'completed');
+            }
+          });
+          const offExit = onExit(() => acknowledge(false));
+          const abort = () => acknowledge(false);
+          signal.addEventListener('abort', abort, { once: true });
+          try {
+            const ack = await call('thread/compact/start', { threadId });
+            return !!ack && await terminal;
+          } finally {
+            signal.removeEventListener('abort', abort);
+            off();
+            offExit();
+          }
+        },
+        async injectItems(text) {
+          signal.throwIfAborted();
+          await call('thread/inject_items', {
+            threadId, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }],
+          });
+        },
+      });
+    }, signal, {
+      ...(verifyHooks ? {
+        extraEnv: { CLOUDCLI_COMPACT_OWNER: 'manual' },
+        args: ['-c', 'shell_environment_policy.set.CLOUDCLI_COMPACT_OWNER="manual"'],
+      } : {}),
+      onSpawn,
+    });
   },
 
   /**

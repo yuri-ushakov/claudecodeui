@@ -197,7 +197,7 @@ test('zero exit, an empty compact and a regular checkpoint do not confirm a boun
     process.env.AGY_TEST_MODE = 'ordinary';
     const cursor = await antigravityCompaction.cursor(operation.target.transcriptPath);
     assert.ok(cursor);
-    assert.equal((await antigravityCompaction.run(operation.target, new AbortController().signal)).streamConfirmed, true);
+    assert.equal((await antigravityCompaction.run!(operation.target, new AbortController().signal)).streamConfirmed, true);
     assert.equal(await antigravityCompaction.boundary(operation.target, cursor), null);
   });
 });
@@ -603,4 +603,48 @@ test('cancelling the owned executing slot keeps an unconfirmed epoch and jitter-
     assert.equal(contextCompactionsDb.epoch('app'), 0);
     assert.equal(chatRunRegistry.isProcessing('app'), false);
   });
+});
+
+test('operator can acknowledge pre and post uncertainty only after the writer is gone', async () => {
+  for (const phase of ['uncertain', 'post_ready'] as const) {
+    await scratch(async ({ root, file }) => {
+      const id = 'unknown-' + phase;
+      const post = phase === 'post_ready';
+      const writer = antigravityCompaction.hasLiveWriter;
+      let alive = true;
+      antigravityCompaction.hasLiveWriter = async () => alive;
+      try {
+        const cursor = await antigravityCompaction.cursor(file);
+        assert.ok(cursor);
+        assert.ok(contextCompactionsDb.accept({
+          id, appSessionId: 'app', provider: 'antigravity', epoch: 0, target: {
+            nativeId: 'native', cwd: root, model: null, effort: null, permissionMode: null, transcriptPath: file,
+          },
+          trigger: 'manual', sourceTurn: null, nonce: 'nonce', phase, sequence: 0,
+          nativeCursor: cursor, boundary: post ? { key: 'boundary', cursor } : null,
+          code: post ? 'COMPACT_POST_UNCERTAIN' : 'COMPACT_PRE_UNCERTAIN', hasHooks: true, streamConfirmed: post,
+          postAttempts: 1, postPayload: post ? 'pending' : null,
+          delivery: post ? { cursor, path: file, runId: 'aborted-run' } : null,
+          retryAt: Date.now() + 10_000, rearmed: false, updatedAt: Date.now(),
+        }));
+        const before = contextCompactionsDb.latest('app');
+        assert.ok(before);
+        if (post) assert.ok(contextCompactionsDb.update(before, { boundary: before.boundary }));
+        await assert.rejects(contextCompactionService.resolve('app', id, 'resolve-uncertain'), {
+          code: 'COMPACT_RECOVERY_UNAVAILABLE',
+        });
+        alive = false;
+        const result = await contextCompactionService.resolve('app', id, 'resolve-uncertain');
+        assert.equal(result.code, 'COMPACT_UNCERTAINTY_ACKNOWLEDGED');
+        assert.equal(contextCompactionsDb.active('app'), null);
+        assert.equal(contextCompactionsDb.epoch('app'), post ? 1 : 0);
+        await assert.rejects(contextCompactionService.resolve('app', id, 'resolve-uncertain'), {
+          code: 'COMPACT_RECOVERY_UNAVAILABLE',
+        });
+        assert.match(await readFile(file, 'utf8'), /preserve this/);
+      } finally {
+        antigravityCompaction.hasLiveWriter = writer;
+      }
+    });
+  }
 });

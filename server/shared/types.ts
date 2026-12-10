@@ -531,6 +531,7 @@ export type ClearedContextSegment = {
 export type CompactionInfo = {
   id?: string;
   source?: string;
+  operationId?: string;
   postHookStatus?: string;
   phase: 'running' | 'done' | 'failed';
   /** Whether the user asked for it or the context window did. */
@@ -888,8 +889,10 @@ export type ProviderRuntimeContext = {
   getProviderModels(): Promise<ProviderModelsDefinition>;
   normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[];
   isProviderInstalled(): Promise<boolean>;
+  /** Resolves the currently indexed transcript for the requested app session. */
+  readTranscriptPath?(sessionId: string): string | null;
   /** Supplies a bounded native transcript sample for a runtime whose stream reports billing. */
-  readContextUsage?(sessionId: string, nativeId: string, turnStartedAt: number): Promise<ContextUsageSample | null>;
+  readContextUsage?(sessionId: string, nativeId: string, turnStartedAt: number, model?: string): Promise<ContextUsageSample | null>;
   /** Evaluates a completed foreground sample against the policy under its original lease. */
   considerAutoCompaction?(sessionId: string, runId: string, model: string | null, usage: ContextUsageSample): Promise<void>;
   /**
@@ -1927,7 +1930,7 @@ export type ContextUsageSample = {
 };
 
 /** An idempotent compact request in the stable app session namespace. */
-export type CompactionRequest = { requestId: string };
+export type CompactionRequest = { requestId: string; focus?: string };
 
 /** Durable stages. Only a verified boundary advances the context epoch. */
 export type CompactionPhase =
@@ -1938,7 +1941,13 @@ export type CompactionPhase =
 export type CompactionCursor = { dev: number; ino: number; offset: number };
 
 /** A unique native boundary in a pinned conversation and transcript. */
-export type CompactionBoundary = { key: string; cursor: CompactionCursor };
+export type CompactionBoundary = {
+  key: string;
+  cursor: CompactionCursor;
+  source?: string;
+  /** Native UUID already published by both the SDK and history parser. */
+  nativeMessageId?: string;
+};
 
 /** Provider runtime parameters retained across the managed compact invocation. */
 export type CompactionTarget = {
@@ -1948,26 +1957,48 @@ export type CompactionTarget = {
   model: string | null;
   effort: string | null;
   permissionMode: string | null;
+  focus?: string;
 };
 
 /** Result of a compact subprocess. A successful exit alone carries no boundary. */
 export type CompactionExecution = {
   streamConfirmed: boolean;
-  code: 'COMPACT_TIMEOUT' | 'COMPACT_CANCELLED' | 'COMPACT_UNCERTAIN' | 'COMPACT_CLI_UNVERIFIED' | null;
+  code: 'COMPACT_TIMEOUT' | 'COMPACT_CANCELLED' | 'COMPACT_UNCERTAIN' | 'COMPACT_CLI_UNVERIFIED'
+    | 'COMPACT_NATIVE_BUSY' | 'COMPACT_HOOKS_UNVERIFIED' | null;
+  nativePostReady?: boolean;
+  /** If the SDK reports a boundary UUID, the disk receipt must carry the same UUID. */
+  boundaryKey?: string;
 };
 
 /** Provider operations available to the core for a verified CLI profile. */
 export type ContextCompactionAdapter = {
   mode: 'in-place';
-  transcriptPath(nativeId: string): string;
+  hookOwner?: 'native';
+  autoOwner?: 'native';
+  acceptsArguments?: boolean;
+  transcriptPath(nativeId: string, cwd?: string): string;
   cursor(file: string): Promise<CompactionCursor | null>;
   probe(): Promise<string | null>;
   verifiedWindow(version: string, model: string | null): number | null;
+  /** Compare native configuration with the observed window for this exact model. */
+  verifiedAutoWindow?(model: string | null, reported: number | null): Promise<number | null>;
   hasLiveWriter(operation: ContextCompaction): Promise<boolean>;
-  recoverPost(operation: ContextCompaction): Promise<void>;
-  run(target: CompactionTarget, signal: AbortSignal, onSpawn?: (pid: number) => void): Promise<CompactionExecution>;
+  recoverPost?(operation: ContextCompaction): Promise<void>;
+  run?(target: CompactionTarget, signal: AbortSignal, onSpawn?: (pid: number) => void): Promise<CompactionExecution>;
+  /**
+   * Holds a native connection through confirmation and optional delivery. Core owns durable phases
+   * and calls the injector only after the payload and delivery intent have been committed.
+   */
+  runManaged?(
+    operation: ContextCompaction, signal: AbortSignal, writer: ProviderRuntimeWriter, onSpawn: (pid: number) => void,
+    confirm: (result: CompactionExecution, inject?: (text: string) => Promise<void>) => Promise<void>,
+  ): Promise<void>;
+  injectPost?(operation: ContextCompaction, text: string, signal: AbortSignal, onSpawn: (pid: number) => void): Promise<void>;
+  postReceipt?(operation: ContextCompaction): Promise<'present' | 'absent' | 'unknown'>;
   boundary(target: CompactionTarget, cursor: CompactionCursor, limit?: number): Promise<CompactionBoundary | null>;
-  supportsPost(root: string): Promise<boolean>;
+  /** Verifies provider-specific safe admission before any project hook is started. */
+  readyToCompact?(operation: ContextCompaction): Promise<boolean>;
+  supportsPost(root: string, nativeId?: string): Promise<boolean>;
 };
 
 /** Journal snapshot used by the core, repository and native history/receipt readers. */
@@ -1989,7 +2020,12 @@ export type ContextCompaction = {
   streamConfirmed: boolean;
   /** Process group of the native compact writer when its PID was persisted. */
   writerPid?: number;
+  /** Native writer held open while a separate project hook process runs. */
+  nativeWriterPid?: number;
   postAttempts: number;
+  /** RPC delivery holds the reserved slot through recovery, even before a receipt intent exists. */
+  exclusivePost?: boolean;
+  deliveryAttempts?: number;
   postPayload: string | null;
   delivery: { runId: string; cursor: CompactionCursor; path: string; pid?: number } | null;
   retryAt: number;
@@ -2003,10 +2039,11 @@ export type SessionCompactionMetadata = {
   available: boolean;
   reason: string | null;
   mode: 'in-place' | 'unavailable';
-  acceptsArguments: false;
+  acceptsArguments: boolean;
   autoAvailable: boolean;
   autoReason: string | null;
   autoThreshold: number | null;
+  configuredThreshold?: number;
   operation: { id: string; phase: CompactionPhase; code: string | null; postStatus: string } | null;
 };
 // ---------------------------

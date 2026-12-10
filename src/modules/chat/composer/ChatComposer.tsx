@@ -15,7 +15,7 @@ import { EraserIcon, PaperclipIcon, MessageSquareIcon, XIcon, Loader2, PencilIco
 import { useVoiceInput } from '@/modules/chat/hooks/useVoiceInput';
 import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
-import type { AttachmentRejection, BackgroundSendChoice, BackgroundSendPrompt, LLMProvider, PendingSteer, QueuedDraft, ScheduledMessage, SlashCommand, SessionActivity, PendingPermissionRequest, PermissionMode, ProviderModelOption, ProviderModelsDefinition } from '@/shared/types';
+import type { AttachmentRejection, BackgroundSendChoice, BackgroundSendPrompt, LLMProvider, PendingSteer, QueuedDraft, ScheduledMessage, SessionCompactionMetadata, SlashCommand, SessionActivity, PendingPermissionRequest, PermissionMode, ProviderModelOption, ProviderModelsDefinition } from '@/shared/types';
 import {
   PromptInput,
   PromptInputHeader,
@@ -78,6 +78,7 @@ type ChatComposerProps = {
   onSelectModel: (model: string) => void;
   modelsLoading: boolean;
   tokenBudget: Record<string, unknown> | null;
+  compaction?: SessionCompactionMetadata;
   onShowTokenUsage: () => void;
   /** Clears the session's context; absent when the session cannot be cleared. */
   onClearContext?: () => void;
@@ -171,6 +172,7 @@ export default function ChatComposer({
   onSelectModel,
   modelsLoading,
   tokenBudget,
+  compaction,
   onClearContext,
   onShowTokenUsage,
   slashCommandsCount,
@@ -380,7 +382,7 @@ export default function ChatComposer({
           how much context is left, so the token usage stays reachable below it. */}
       {hasQuestionPanel && (
         <div className="mx-auto flex chat-content-width justify-end">
-          <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
+          <TokenUsageSummary compaction={compaction} usage={tokenBudget} onClick={onShowTokenUsage} />
         </div>
       )}
 
@@ -512,7 +514,7 @@ export default function ChatComposer({
               <VoiceInputButton state={voiceState} onToggle={voiceToggle} errorMsg={voiceError} />
             )}
 
-            <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
+            <TokenUsageSummary compaction={compaction} usage={tokenBudget} onClick={onShowTokenUsage} />
 
             {onClearContext && (
               <PromptInputButton

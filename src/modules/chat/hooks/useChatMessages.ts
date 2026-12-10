@@ -112,6 +112,7 @@ function appendCompactionRow(
   // it: against a server that reports none it is the only trace there is.
   if (
     state.hasCompactionRow
+    && !msg.compact
     && msg.kind === 'text'
     && msg.role === 'assistant'
     && COMPACTION_NOTICE.test(text)

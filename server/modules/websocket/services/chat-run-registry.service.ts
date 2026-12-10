@@ -29,6 +29,7 @@ type ChatRunStatus = 'running' | 'completed';
 type ChatRun = {
   id: string;
   compactionId?: string;
+  nativeCompactionProtected?: boolean;
   appSessionId: string;
   provider: LLMProvider;
   providerSessionId: string | null;
@@ -291,13 +292,14 @@ function recordProviderSessionId(run: ChatRun, providerSessionId: string): void 
   }
 }
 
-type SlotSource = (sessionId: string) => Promise<number>;
+type SlotSource = (sessionId: string, isCurrent: () => boolean) => Promise<number>;
 
 type CompactSource = (sessionId: string) => Promise<boolean>;
 let slotSource: SlotSource | null = null;
 let compactSource: CompactSource | null = null;
 let hasWaitingMessages: ((sessionId: string) => boolean) | null = null;
-const slotPasses = new Map<string, { repeat: boolean }>();
+type SlotPass = { source?: SlotSource; compact?: CompactSource };
+const slotPasses = new Map<string, { next?: SlotPass }>();
 
 /**
  * Registry of live provider runs keyed by the stable app session id.
@@ -326,21 +328,25 @@ export const chatRunRegistry = {
   async requestSlotPass(appSessionId: string, source?: SlotSource, compact?: CompactSource): Promise<number> {
     const existing = slotPasses.get(appSessionId);
     if (existing) {
-      existing.repeat = true;
+      existing.next = { source, compact };
       return 0;
     }
-    const pass = { repeat: false };
+    const pass: { next?: SlotPass } = { next: { source, compact } };
     slotPasses.set(appSessionId, pass);
     let count = 0;
     try {
-      do {
-        pass.repeat = false;
-        if (!await (compact ?? compactSource)?.(appSessionId) && !this.blocksCompactionTurn(appSessionId)) {
+      while (pass.next) {
+        const candidate = pass.next;
+        pass.next = undefined;
+        const registered = slotSource;
+        const isCurrent = () => !pass.next && registered === slotSource;
+        if (!await (candidate.compact ?? compactSource)?.(appSessionId)
+          && !this.blocksCompactionTurn(appSessionId) && isCurrent()) {
           // The durable wake FIFO source is inserted here in PR 3.
-          const messages = source ?? slotSource;
-          if (messages) count += await messages(appSessionId);
+          const messages = candidate.source ?? registered;
+          if (messages) count += await messages(appSessionId, isCurrent);
         }
-      } while (pass.repeat && slotSource);
+      }
     } catch {
       console.error('[ChatRunRegistry] Slot dispatch failed');
     } finally {
@@ -352,14 +358,15 @@ export const chatRunRegistry = {
   /** Durable admission guard shared by chat, agent status, the poll and direct detached starts. */
   blocksCompactionTurn(appSessionId: string): boolean {
     const operation = contextCompactionsDb.active(appSessionId);
-    return operation ? operation.phase !== 'post_ready' || operation.delivery !== null
+    return operation ? operation.phase !== 'post_ready' || operation.exclusivePost === true
+      || operation.delivery !== null || operation.code === 'COMPACT_POST_UNCERTAIN'
       : contextCompactionsDb.latest(appSessionId)?.code === 'COMPACT_RESTART_UNCERTAIN';
   },
 
   /** Shared admission for destructive edits and scheduled interrupts before any side effect. */
   blocksInterruption(appSessionId: string): boolean {
     const run = runs.get(appSessionId);
-    return (run?.status === 'running' && !!run.compactionId)
+    return (run?.status === 'running' && Boolean(run.compactionId || run.nativeCompactionProtected))
       || contextCompactionsDb.active(appSessionId) !== null
       || contextCompactionsDb.latest(appSessionId)?.code === 'COMPACT_RESTART_UNCERTAIN';
   },
@@ -386,6 +393,7 @@ export const chatRunRegistry = {
     connection: RealtimeClientConnection | null;
     userId: string | number | null;
     compactionId?: string;
+    nativeCompactionProtected?: boolean;
     fromSlotSource?: boolean;
     mutatesContext?: boolean;
   }): ChatRun | null {
@@ -404,6 +412,7 @@ export const chatRunRegistry = {
     const run: ChatRun = {
       id: randomUUID(),
       compactionId: input.compactionId,
+      nativeCompactionProtected: input.nativeCompactionProtected,
       appSessionId: input.appSessionId,
       provider: input.provider,
       providerSessionId: input.providerSessionId,

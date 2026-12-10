@@ -5,10 +5,11 @@ import path from 'node:path';
 
 import { contextCompactionsDb } from '@/modules/database/index.js';
 import type { ContextCompaction } from '@/shared/index.js';
+import { compactionTranscriptCursor, readCompactionTranscriptAfter } from '@/shared/utils.js';
 
 import { isAntigravityMainResponse } from '../../services/provider-token-usage.service.js';
 
-import { antigravityAfter, antigravityCompaction, antigravityCursor } from './antigravity-compaction.provider.js';
+import { antigravityCompaction } from './antigravity-compaction.provider.js';
 
 function postBlock(operation: ContextCompaction): string {
   return `[cloudcli:post-compact:${operation.id}:${operation.nonce}]\n${operation.postPayload}`;
@@ -39,7 +40,7 @@ export async function stageAntigravityPost(
     || await realpath(cwd).catch(() => null) !== operation.target.cwd) {
     throw new Error('COMPACT_POST_HANDOFF_UNAVAILABLE');
   }
-  const cursor = await antigravityCursor(operation.target.transcriptPath);
+  const cursor = await compactionTranscriptCursor(operation.target.transcriptPath);
   if (!cursor) throw new Error('COMPACT_POST_TRANSCRIPT_UNAVAILABLE');
 
   const folder = await mkdtemp(path.join(os.tmpdir(), 'cloudcli-agy-post-'));
@@ -73,7 +74,7 @@ export async function settleAntigravityPost(operation: ContextCompaction, proces
     }
     return;
   }
-  const rows = await antigravityAfter(
+  const rows = await readCompactionTranscriptAfter(
     operation.target.transcriptPath, cursor, processExited ? undefined : 2 * 1024 * 1024, true,
   );
   const block = postBlock(operation);
@@ -92,7 +93,7 @@ export async function settleAntigravityPost(operation: ContextCompaction, proces
     return;
   }
   if (rows && matches?.length === 0 && !sawModel) {
-    const end = await antigravityCursor(operation.target.transcriptPath);
+    const end = await compactionTranscriptCursor(operation.target.transcriptPath);
     const last = rows.at(-1)?.cursor ?? cursor;
     // A prefix proves receipt, but only a full scan and ownership of the file prove no receipt.
     if (end?.dev === last.dev && end.ino === last.ino && end.offset === last.offset) {

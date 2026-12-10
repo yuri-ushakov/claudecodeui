@@ -147,3 +147,11 @@ describe('compaction rows and the projection cache', () => {
     expect(second[0]).not.toBe(firstRow);
   });
 });
+
+it('keeps both explicit boundaries with identical text and folds no legacy acknowledgement into them', () => {
+  const first = row({ content: 'Compacted', compact: { id: 'first', phase: 'done', postHookStatus: 'pending' } });
+  const second = row({ content: 'Compacted', compact: { id: 'second', phase: 'done' } });
+  const messages = normalizedToChatMessages([first, row({ content: 'Compacted' }), second]);
+  expect(messages.map(({ compact }) => compact?.id)).toEqual(['first', 'second']);
+  expect(messages[0].compact?.postHookStatus).toBe('pending');
+});

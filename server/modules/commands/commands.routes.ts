@@ -204,6 +204,12 @@ const builtInCommands = [
     metadata: { type: "builtin" },
   },
   {
+    name: "/compact",
+    description: "Compact this session while keeping its history",
+    namespace: "builtin",
+    metadata: { type: "builtin" },
+  },
+  {
     name: "/cost",
     description: "Display token usage information",
     namespace: "builtin",
@@ -461,6 +467,8 @@ Custom commands can be created in:
       data: {},
     };
   },
+
+  "/compact": async () => ({ type: "builtin", action: "compact", data: {} }),
 
   "/config": async (args, context) => {
     return {

@@ -271,7 +271,7 @@ export function resolveCodexCli(env: NodeJS.ProcessEnv = process.env): CodexCli 
 export function createCodexProcessEnv(cli: CodexCli, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (value !== undefined) {
+    if (value !== undefined && key.toUpperCase() !== 'CLOUDCLI_COMPACT_OWNER') {
       env[key] = value;
     }
   }

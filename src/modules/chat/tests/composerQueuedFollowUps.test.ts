@@ -358,11 +358,11 @@ test('a slash command is not merged with a queued message: it stays in the compo
   const { view, errors } = render();
   await submit(view, 'fix the failing test');
 
-  await submit(view, '/compact');
+  await submit(view, '/review');
 
-  assert.equal(queuedOnServer()?.content, 'fix the failing test', 'the queued text is not turned into /compact arguments');
+  assert.equal(queuedOnServer()?.content, 'fix the failing test', 'the queued text is not turned into /review arguments');
   assert.equal(view.result.current.queuedDraft?.content, 'fix the failing test');
-  assert.equal(view.result.current.input, '/compact', 'the command is kept to send on its own later');
+  assert.equal(view.result.current.input, '/review', 'the command is kept to send on its own later');
   assert.equal(errors.length, 1);
   assert.equal(errors[0]?.content, 'Failed to queue message: A slash command runs as a turn of its own, so it cannot be combined with the queued message. Send it after the queued message has gone.');
 });
@@ -373,7 +373,7 @@ test('the slash-command refusal is shown in the user\'s language', async () => {
     const { view, errors } = render();
     await submit(view, 'fix the failing test');
 
-    await submit(view, '/compact');
+    await submit(view, '/review');
 
     assert.equal(errors.length, 1);
     assert.equal(errors[0]?.content, i18n.t('chat:input.queue.notCombinable'));

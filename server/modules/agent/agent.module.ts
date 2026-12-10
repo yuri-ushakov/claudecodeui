@@ -12,7 +12,7 @@ import {
   sessionsDb,
   userDb,
 } from '@/modules/database/index.js';
-import { providerModelsService, sessionsService } from '@/modules/providers/index.js';
+import { contextCompactionService, providerModelsService, sessionsService } from '@/modules/providers/index.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
 import type { LLMProvider } from '@/shared/types.js';
 import { IS_PLATFORM } from '@/shared/utils.js';
@@ -57,6 +57,7 @@ export function createAgentModule(externalDependencies: AgentExternalDependencie
       archiveSession: (sessionId) => sessionsService.archiveSessionAfterRun(sessionId),
     },
     runs: chatRunRegistry,
+    protectsNativeTurn: contextCompactionService.protectsNativeTurn,
     GithubClient: Octokit,
     ...externalDependencies,
   });

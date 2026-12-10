@@ -1,10 +1,11 @@
-import { spawn as spawnOwnedChild } from 'node:child_process';
+import { execFile, spawn as spawnOwnedChild } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import {
   access,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   readlink,
@@ -16,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import spawn from 'cross-spawn';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
@@ -26,6 +28,7 @@ import type {
   ApiSuccessShape,
   AppErrorOptions,
   CliVersionProbe,
+  CompactionCursor,
   ContextCompaction,
   NormalizedMessage,
   ProviderCurrentActiveModel,
@@ -1761,9 +1764,87 @@ export function runOwnedProcess(
   });
 }
 
+/** Runtime and core pin the native file before operations whose evidence must follow it. */
+export async function compactionTranscriptCursor(file: string): Promise<CompactionCursor | null> {
+  try {
+    const info = await stat(file);
+    return info.isFile() ? { dev: info.dev, ino: info.ino, offset: info.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads a bounded append range. Post verification may use complete lines of its prefix. */
+export async function readCompactionTranscriptAfter(
+  file: string, cursor: CompactionCursor, limit = 256 * 1024, prefix = false,
+) {
+  const handle = await open(file, 'r').catch(() => null);
+  if (!handle) return null;
+  try {
+    const { dev, ino, size } = await handle.stat();
+    const appended = size - cursor.offset;
+    if (dev !== cursor.dev || ino !== cursor.ino || appended < 0 || (!prefix && appended > limit)) return null;
+    const length = Math.min(appended, limit);
+    if (length === 0) return [];
+    const buffer = Buffer.alloc(length + Number(cursor.offset > 0));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, Math.max(0, cursor.offset - 1));
+    if (bytesRead !== buffer.length || (cursor.offset > 0 && buffer[0] !== 10)
+      || (!prefix && buffer.at(-1) !== 10)) return null;
+
+    const rows: Array<{ entry: AnyRecord; cursor: CompactionCursor }> = [];
+    let start = Number(cursor.offset > 0);
+    for (let end = start; end < buffer.length; end += 1) {
+      if (buffer[end] !== 10) continue;
+      const line = buffer.toString('utf8', start, end).trim();
+      if (line) {
+        const entry: unknown = JSON.parse(line);
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+        rows.push({
+          entry,
+          cursor: { dev, ino, offset: cursor.offset + end + 1 - Number(cursor.offset > 0) },
+        });
+      }
+      start = end + 1;
+    }
+    return rows;
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Recovery checks journaled native and hook writers as well as CLI invocations resuming the native ID. */
+export async function hasCompactionWriter(operation: ContextCompaction): Promise<boolean> {
+  for (const pid of [operation.nativeWriterPid, operation.writerPid]) {
+    if (!pid) continue;
+    try {
+      const grouped = process.platform !== 'win32' && pid === operation.writerPid;
+      process.kill(grouped ? -pid : pid, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return true;
+    }
+  }
+  if (process.platform === 'win32') return !operation.nativeWriterPid;
+  try {
+    const { stdout } = await promisify(execFile)('/bin/ps', ['-ww', '-eo', 'stat=,args='], {
+      timeout: 2_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout.split('\n').some((line) => {
+      const [state, ...argv] = line.trim().split(/\s+/);
+      return !state.startsWith('Z') && argv.includes(operation.target.nativeId)
+        && argv.some((part) => /(?:^|\/)(?:claude|codex)(?:\.js)?$/.test(part));
+    });
+  } catch {
+    return true;
+  }
+}
+
 /** Providers uses this projection in live events, metadata and history for the same journal row. */
 export function compactionPostStatus(operation: ContextCompaction): string {
   if (!operation.hasHooks) return 'skipped';
+  if (operation.code === 'COMPACT_UNCERTAINTY_ACKNOWLEDGED') return 'uncertain';
   if (operation.phase === 'completed') return 'delivered';
   if (operation.phase === 'cancelled') return 'discarded';
   if (operation.delivery) return 'awaiting_receipt';

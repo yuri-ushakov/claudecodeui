@@ -36,7 +36,7 @@ const renderHandlers = () => {
     lastSeqRef: { current: new Map() },
     statusCheckSentAtRef: { current: new Map() },
     requestLatestMessages: async () => {},
-    sessionStore: {} as SessionStore,
+    sessionStore: { updateTokenUsage: (_sessionId, usage) => usage as Record<string, unknown> } as SessionStore,
   }));
 
   const dispatch = (event: ServerEvent) => listener?.(event);

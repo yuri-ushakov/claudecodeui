@@ -9,13 +9,14 @@ import {
   createNormalizedMessage,
 } from '@/shared/index.js';
 import type { AnyRecord, ContextCompaction, ContextUsageSample, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/index.js';
+import { compactionTranscriptCursor, readCompactionTranscriptAfter } from '@/shared/utils.js';
 
 import {
   antigravityContextUsage, antigravityLegacyBudget, isAntigravityMainResponse, readAntigravityContextUsage,
 } from '../../services/provider-token-usage.service.js';
 
 import {
-  antigravityAfter, antigravityCompaction, antigravityCursor, buildAntigravityArgs, getAntigravityTranscriptPath,
+  antigravityCompaction, buildAntigravityArgs, getAntigravityTranscriptPath,
 } from './antigravity-compaction.provider.js';
 import { releaseUnstartedAntigravityPost, settleAntigravityPost, stageAntigravityPost } from './antigravity-post-handoff.js';
 
@@ -101,7 +102,7 @@ async function queryAntigravity(
   const runId = ws.runId;
   const contextEpoch = sessionId ? contextCompactionsDb.epoch(sessionId) : 0;
   const transcriptPath = providerSessionId ? getAntigravityTranscriptPath(providerSessionId) : null;
-  const startCursor = transcriptPath ? await antigravityCursor(transcriptPath) : null;
+  const startCursor = transcriptPath ? await compactionTranscriptCursor(transcriptPath) : null;
   const version = await antigravityCompaction.probe();
   let post: ContextCompaction | null = null;
   const usage: { latest: ContextUsageSample | null } = { latest: null };
@@ -453,7 +454,7 @@ async function queryAntigravity(
       if (!terminalFailure && matchedConversation) {
         let sample = usage.latest;
         if (sample?.used == null && transcriptPath && startCursor) {
-          const rows = await antigravityAfter(transcriptPath, startCursor);
+          const rows = await readCompactionTranscriptAfter(transcriptPath, startCursor);
           if (rows) sample = readAntigravityContextUsage(rows.map(({ entry }) => JSON.stringify(entry)).join('\n'), {
             model: activeModel ?? null, version, providerSessionId: activeSid(), contextEpoch, hasCompaction: false,
           }).sample;
