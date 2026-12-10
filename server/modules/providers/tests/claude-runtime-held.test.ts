@@ -734,7 +734,8 @@ test('managed Claude compact uses the retained SDK process and requires a bounda
   await withConversation('app-managed-claude', async ({ script, turn, sessionId, cwd, context }) => {
     context.resolveProviderSessionId = () => NATIVE_ID;
     const first = turn(createWriter());
-    await settle();
+    for (let attempt = 0; script.starts() === 0 && attempt < 200; attempt += 1) await settle();
+    assert.equal(script.starts(), 1);
     script.emit(init());
     script.emit(say('first answer'));
     script.emit(result());
@@ -762,7 +763,7 @@ test('managed Claude compact uses the retained SDK process and requires a bounda
         operation, new AbortController().signal, createWriter(), () => {},
         async (value) => { observations.push(value); },
       );
-      await settle();
+      for (let attempt = 0; script.stdin.length < 2 && attempt < 200; attempt += 1) await settle();
       assert.equal(script.starts(), 1);
       assert.match(JSON.stringify(script.stdin.at(-1)), /\/compact keep the plan/);
       script.emit({ ...hook, subtype: 'hook_started' });
