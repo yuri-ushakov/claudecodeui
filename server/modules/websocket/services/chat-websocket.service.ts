@@ -10,6 +10,7 @@ import {
   providerModelsService,
   sessionsService,
   sideQuestionsService,
+  contextCompactionService,
   toolPolicyService,
 } from '@/modules/providers/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
@@ -257,7 +258,8 @@ async function dispatchRun(
   turnSource: TurnSource,
   extraRuntimeOptions: AnyRecord = {},
   beforeRun?: (run: NonNullable<ReturnType<typeof chatRunRegistry.startRun>>) => void | Promise<void>,
-): Promise<{ started: boolean; error: string | null }> {
+  onAdmitted?: () => boolean,
+): Promise<{ started: boolean; error: string | null; deferred?: boolean }> {
   const provider = session.provider as LLMProvider;
 
   const run = chatRunRegistry.startRun({
@@ -266,6 +268,8 @@ async function dispatchRun(
     providerSessionId: session.provider_session_id,
     connection: ws,
     userId,
+    fromSlotSource: turnSource === 'queued' || turnSource === 'scheduled',
+    mutatesContext: !!beforeRun,
   });
 
   if (!run) {
@@ -277,7 +281,11 @@ async function dispatchRun(
         sessionId
       );
     }
-    return { started: false, error: 'A run is already in progress for this session.' };
+    return { started: false, error: 'A run was already in progress for this session.', deferred: true };
+  }
+  if (onAdmitted && !onAdmitted()) {
+    chatRunRegistry.completeRunIfCurrent(run, { exitCode: 1 });
+    return { started: false, error: null, deferred: true };
   }
 
   const clientOptions = (data.options ?? {}) as AnyRecord;
@@ -695,7 +703,8 @@ async function handleChatAbort(
   }
 
   const run = chatRunRegistry.getRun(sessionId);
-  if (!run || run.status !== 'running') {
+  if (typeof data.compactionId === 'string' && contextCompactionService.cancel(sessionId, data.compactionId)) return;
+  if (!run || run.status !== 'running' || run.compactionId) {
     sendProtocolError(ws, 'NO_ACTIVE_RUN', `Session "${sessionId}" has no active run.`, sessionId);
     return;
   }
@@ -910,12 +919,13 @@ export async function runDetachedChatTurn(
      * land mid-run, so the timer outranks whatever is running.
      */
     interruptActiveRun?: boolean;
+    onAdmitted?: () => boolean;
     /** Who is sending, for the runtime's log; a scheduled message unless said otherwise. */
     turnSource?: Exclude<TurnSource, 'chat' | 'agent'>;
   },
   dependencies: ChatWebSocketDependencies,
-): Promise<{ started: boolean; error: string | null }> {
-  const session = sessionsDb.getSessionById(input.sessionId);
+): Promise<{ started: boolean; error: string | null; deferred?: boolean }> {
+  let session = sessionsDb.getSessionById(input.sessionId);
   if (!session) {
     return { started: false, error: 'The session no longer exists.' };
   }
@@ -925,21 +935,22 @@ export async function runDetachedChatTurn(
     return { started: false, error: `Provider "${provider}" is not available.` };
   }
 
+  const deferred = { started: false, error: 'A run was already in progress for this session.', deferred: true };
+  if (chatRunRegistry.blocksCompactionTurn(input.sessionId)) return deferred;
   const activeRun = chatRunRegistry.getRun(input.sessionId);
-  if (activeRun && activeRun.status === 'running') {
-    if (!input.interruptActiveRun) {
-      return { started: false, error: 'A run was already in progress for this session.' };
-    }
+  if (activeRun?.status === 'running') {
+    if (!input.interruptActiveRun || chatRunRegistry.blocksInterruption(input.sessionId)) return deferred;
     // Same shape as `chat.abort`: cancel the provider run and emit the
     // terminal `complete` on its behalf, so every watching client sees the
     // interrupted run end before this turn's stream begins. The interrupted
     // run's own dispatch settles later through completeRunIfCurrent, which is
     // scoped to that run and cannot touch the one started here.
     const aborted = await dependencies.runtime.abort(activeRun.provider, input.sessionId);
-    chatRunRegistry.completeRunIfCurrent(activeRun, {
-      exitCode: aborted ? 0 : 1,
-      aborted: true,
-    });
+    if (!aborted || chatRunRegistry.getRun(input.sessionId) !== activeRun
+      || chatRunRegistry.blocksInterruption(input.sessionId)) return deferred;
+    chatRunRegistry.completeRunIfCurrent(activeRun, { exitCode: 0, aborted: true });
+    session = sessionsDb.getSessionById(input.sessionId);
+    if (!session) return { started: false, error: 'The session no longer exists.' };
   }
 
   return dispatchRun(
@@ -950,6 +961,9 @@ export async function runDetachedChatTurn(
     { sessionId: input.sessionId, content: input.content, options: input.options ?? {} },
     dependencies,
     input.turnSource ?? 'scheduled',
+    {},
+    undefined,
+    input.onAdmitted,
   );
 }
 

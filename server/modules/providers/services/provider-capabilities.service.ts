@@ -61,6 +61,7 @@ type ProviderCapabilities = {
    * longer points at, and an indexer that leaves such a transcript alone.
    */
   supportsContextClearing: boolean;
+  supportsContextCompaction: boolean;
 };
 
 /**
@@ -91,6 +92,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     // to it with priority `next` joins the running turn.
     supportsSteering: true,
     supportsContextClearing: true,
+    supportsContextCompaction: false,
   },
   cursor: {
     provider: 'cursor',
@@ -108,6 +110,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsSideQuestions: false,
     supportsSteering: false,
     supportsContextClearing: false,
+    supportsContextCompaction: false,
   },
   codex: {
     provider: 'codex',
@@ -129,6 +132,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsSideQuestions: true,
     supportsSteering: false,
     supportsContextClearing: false,
+    supportsContextCompaction: false,
   },
   opencode: {
     provider: 'opencode',
@@ -153,6 +157,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsSideQuestions: true,
     supportsSteering: false,
     supportsContextClearing: false,
+    supportsContextCompaction: false,
   },
   antigravity: {
     provider: 'antigravity',
@@ -170,6 +175,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsSideQuestions: false,
     supportsSteering: false,
     supportsContextClearing: true,
+    supportsContextCompaction: true,
   },
 };
 

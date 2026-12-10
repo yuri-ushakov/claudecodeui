@@ -333,3 +333,28 @@ ${SESSION_DRAFTS_TABLE_SCHEMA_SQL}
 
 ${SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL}
 `;
+
+/** Installed by migrations after legacy session tables have been repaired. */
+export const CONTEXT_COMPACTIONS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS context_compactions (
+  id TEXT PRIMARY KEY,
+  app_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  epoch INTEGER NOT NULL,
+  source_turn TEXT,
+  phase TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  confirmed INTEGER NOT NULL DEFAULT 0,
+  journal TEXT NOT NULL,
+  UNIQUE (app_session_id, epoch, source_turn)
+);
+CREATE INDEX IF NOT EXISTS idx_context_compactions_session ON context_compactions(app_session_id, epoch);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_context_compactions_active
+  ON context_compactions(app_session_id)
+  WHERE phase NOT IN ('completed', 'failed', 'cancelled', 'uncertain');
+CREATE TABLE IF NOT EXISTS context_compaction_requests (
+  app_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  compaction_id TEXT NOT NULL REFERENCES context_compactions(id) ON DELETE CASCADE,
+  PRIMARY KEY (app_session_id, request_id)
+);
+`;

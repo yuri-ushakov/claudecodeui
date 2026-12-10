@@ -8,9 +8,10 @@ import test from 'node:test';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
 import type { IProvider } from '@/shared/interfaces.js';
 import type { BackgroundTaskSummary, WorkflowAgentActivity } from '@/shared/types.js';
 import { AppError, IS_PLATFORM } from '@/shared/utils.js';
@@ -666,5 +667,100 @@ test('the workflow agent route reads an agent\'s timeline and status from its ru
     const missing = await missingResponse.json() as { error: { code: string } };
     assert.equal(missingResponse.status, 404);
     assert.equal(missing.error.code, 'WORKFLOW_AGENT_NOT_FOUND');
+  });
+});
+
+test('compact route validates the idempotency key and rejects a project without opt-in', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    sessionsDb.createAppSession('compact-session', 'antigravity', workspacePath);
+    sessionsDb.assignProviderSessionId('compact-session', 'compact-native');
+    const send = (requestId: unknown) => fetch(`${baseUrl}/api/providers/sessions/compact-session/compact`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId }),
+    });
+    const invalid = await send('invalid id');
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json() as { error: { code: string } }).error.code, 'INVALID_COMPACTION_REQUEST_ID');
+    const unsupported = await send('request-001');
+    assert.equal(unsupported.status, 409);
+    assert.equal((await unsupported.json() as { error: { code: string } }).error.code, 'COMPACT_UNSUPPORTED');
+    const response = await fetch(`${baseUrl}/api/providers/sessions/compact-native`);
+    const metadata = await response.json() as { data: {
+      sessionId: string; compaction: { optedIn: boolean; mode: string };
+    } };
+    assert.equal(metadata.data.sessionId, 'compact-session');
+    assert.equal(metadata.data.compaction.optedIn, false);
+    assert.equal(metadata.data.compaction.mode, 'unavailable');
+  });
+});
+
+test('compact HTTP admission accepts and coalesces request IDs without stopping foreground work', async (t) => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const adapter = providerRegistry.resolveProvider('antigravity').compaction!;
+    t.mock.method(adapter, 'probe', async () => '1.5.28');
+    await mkdir(path.join(workspacePath, '.cloudcli'), { recursive: true });
+    await mkdir(path.join(workspacePath, '.claude'));
+    await writeFile(path.join(workspacePath, '.cloudcli', 'compaction.json'), '{"version":1,"enabled":true}');
+    await writeFile(path.join(workspacePath, '.claude', 'settings.json'), '{"autoCompactWindow":300000}');
+    sessionsDb.createAppSession('compact-http', 'antigravity', workspacePath);
+    sessionsDb.assignProviderSessionId('compact-http', 'compact-native');
+    const old = process.env.CLOUDCLI_COMPACTION_ROOTS;
+    process.env.CLOUDCLI_COMPACTION_ROOTS = JSON.stringify([workspacePath]);
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'compact-http', providerSessionId: 'compact-native', provider: 'antigravity', connection: null, userId: 1,
+    });
+    try {
+      assert.ok(run);
+      const url = `${baseUrl}/api/providers/sessions/compact-native/compact`;
+      for (const requestId of ['idempotent', 'second-client', 'idempotent']) {
+        const response = await fetch(url, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId }),
+        });
+        assert.equal(response.status, 202);
+        const payload = await response.json() as { data: { sessionId: string; phase: string; compactionId: string } };
+        assert.equal(payload.data.sessionId, 'compact-http');
+        assert.equal(payload.data.phase, 'requested');
+        assert.equal(chatRunRegistry.getRun('compact-http'), run);
+        assert.equal(payload.data.compactionId, contextCompactionsDb.active('compact-http')?.id);
+      }
+    } finally {
+      chatRunRegistry.clearAll();
+      if (old === undefined) delete process.env.CLOUDCLI_COMPACTION_ROOTS;
+      else process.env.CLOUDCLI_COMPACTION_ROOTS = old;
+    }
+  });
+});
+
+test('the recovery endpoint acknowledges only the identified uncertainty once the writer is gone', async (t) => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const adapter = providerRegistry.resolveProvider('antigravity').compaction!;
+    const liveness = t.mock.method(adapter, 'hasLiveWriter', async () => true);
+    sessionsDb.createAppSession('compact-recovery', 'antigravity', workspacePath);
+    sessionsDb.assignProviderSessionId('compact-recovery', 'native-recovery');
+    const journal = contextCompactionsDb.accept({
+      id: 'uncertain-operation', nonce: 'fixture', appSessionId: 'compact-recovery', provider: 'antigravity',
+      target: { cwd: workspacePath, nativeId: 'native-recovery', transcriptPath: '/tmp/transcript', model: null,
+        effort: null, permissionMode: null },
+      epoch: 0, trigger: 'manual', sourceTurn: null, phase: 'uncertain', sequence: 0,
+      nativeCursor: null, boundary: null, code: 'COMPACT_RESTART_UNCERTAIN', hasHooks: false,
+      streamConfirmed: false, postAttempts: 0, postPayload: null, delivery: null, retryAt: 0,
+      rearmed: false, updatedAt: Date.now(),
+    })!;
+    const url = `${baseUrl}/api/providers/sessions/native-recovery/compact/recovery`;
+    const send = (body: object) => fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const body = { action: 'resolve-uncertain', compactionId: journal.id };
+    assert.equal((await send({ ...body, action: 'invalid' })).status, 400);
+    assert.equal((await send({ ...body, compactionId: 'different-operation' })).status, 409);
+    assert.equal((await send(body)).status, 409);
+    assert.equal(chatRunRegistry.blocksCompactionTurn('compact-recovery'), true);
+    liveness.mock.mockImplementation(async () => false);
+    const recovered = await send(body);
+    assert.equal(recovered.status, 202);
+    assert.deepEqual((await recovered.json() as { data: unknown }).data, {
+      sessionId: 'compact-recovery', compactionId: journal.id, phase: 'uncertain', code: 'COMPACT_UNCERTAINTY_ACKNOWLEDGED',
+    });
+    assert.equal(chatRunRegistry.blocksCompactionTurn('compact-recovery'), false);
+    assert.equal(contextCompactionsDb.epoch('compact-recovery'), 0);
   });
 });

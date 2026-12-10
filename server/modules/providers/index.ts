@@ -35,3 +35,6 @@ export {
   MAX_SIDE_QUESTIONS_PER_SESSION,
   sideQuestionsService,
 } from './services/side-questions.service.js';
+
+// The slot arbiter dispatches durable compaction work and protects it from ordinary turns.
+export { contextCompactionService } from './services/context-compaction.service.js';

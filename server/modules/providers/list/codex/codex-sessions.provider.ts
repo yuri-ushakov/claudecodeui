@@ -3,13 +3,14 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 
-import { sessionsDb } from '@/modules/database/index.js';
+import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
 import { parseFilesInputTag, toImageAttachments } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import { prepareTranscriptMessages } from '@/shared/message-unification.js';
 import type {
   AnyRecord,
+  ContextUsageSample,
   FetchHistoryOptions,
   FetchHistoryResult,
   MemoryCitation,
@@ -25,6 +26,8 @@ import {
   sliceTailPage,
   truncateSubagentActivity,
 } from '@/shared/utils.js';
+
+import { codexContextUsage } from '../../services/provider-token-usage.service.js';
 
 const PROVIDER = 'codex';
 
@@ -51,6 +54,7 @@ type CodexHistoryResult = {
   offset?: number;
   limit?: number | null;
   tokenUsage?: unknown;
+  contextUsage?: ContextUsageSample;
 };
 
 function readNonEmptyString(value: unknown): string | undefined {
@@ -1283,7 +1287,8 @@ const CODEX_COLLABORATION_CONTROL_TOOLS = new Set([
  * `normalizeHistoryEntry` turns into `NormalizedMessage`s.
  */
 async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryResult> {
-  const sessionFilePath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
+  const session = sessionsDb.getSessionById(sessionId);
+  const sessionFilePath = session?.jsonl_path;
 
   if (!sessionFilePath) {
     console.warn(`Codex session file not found for session ${sessionId}`);
@@ -1292,6 +1297,8 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
 
   const messages: AnyRecord[] = [];
   let tokenUsage: AnyRecord | null = null;
+  const position = { providerSessionId: session.provider_session_id, contextEpoch: contextCompactionsDb.epoch(sessionId) };
+  let contextUsage = codexContextUsage(null, position, null);
 
   /** Call ids whose orchestration wrapper must never reach the transcript. */
   const ignoredToolCallIds = new Set<string>();
@@ -1359,6 +1366,7 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
     if (entry.type === 'event_msg') {
       if (payload.type === 'token_count' && payload.info) {
         const info = payload.info as AnyRecord;
+        contextUsage = codexContextUsage(info, position, timestamp);
         if (info.total_token_usage) {
           const usage = info.total_token_usage as AnyRecord;
           tokenUsage = { used: usage.total_tokens || 0, total: info.model_context_window || 200000 };
@@ -1892,7 +1900,7 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
   }
 
   messages.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
-  return { messages, tokenUsage: tokenUsage ?? undefined };
+  return { messages, tokenUsage: tokenUsage ?? undefined, contextUsage };
 }
 
 /**
@@ -2417,6 +2425,7 @@ export class CodexSessionsProvider implements IProviderSessions {
       offset: normalizedOffset,
       limit: normalizedLimit,
       tokenUsage: result.tokenUsage,
+      contextUsage: result.contextUsage,
     };
   }
 }

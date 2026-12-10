@@ -7,6 +7,8 @@ import type {
 import { createCompleteMessage, readObjectRecord } from '@/shared/utils.js';
 
 type ChatSessionWriterOptions = {
+  runId?: string;
+  isCurrentRun?: () => boolean;
   connection: RealtimeClientConnection | null;
   userId: string | number | null;
   provider: LLMProvider;
@@ -45,6 +47,8 @@ type ChatSessionWriterOptions = {
  */
 export class ChatSessionWriter {
   userId: string | number | null;
+  readonly runId: string | undefined;
+  readonly isCurrentRun: (() => boolean) | undefined;
   /**
    * Some runtimes feature-detect their writer with this flag; keep it so the
    * gateway writer is a drop-in replacement for `WebSocketWriter`.
@@ -73,6 +77,8 @@ export class ChatSessionWriter {
 
   constructor(options: ChatSessionWriterOptions) {
     this.options = options;
+    this.runId = options.runId;
+    this.isCurrentRun = options.isCurrentRun;
     // A run started by a timer has no audience yet. Everything still goes
     // through `decorateOutboundEvent` into the run's replay buffer, so a
     // client that subscribes mid-run catches up from the beginning.

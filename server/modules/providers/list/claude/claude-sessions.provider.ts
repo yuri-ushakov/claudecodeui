@@ -30,7 +30,7 @@ import {
   stripAnsiSequences,
   truncateSubagentActivity,
 } from '@/shared/utils.js';
-import { sessionsDb } from '@/modules/database/index.js';
+import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import { getClaudeSDKSessionStartTime } from '@/modules/providers/list/claude/claude-runtime.provider.js';
 import {
   getReportedClaudeContextWindow,
@@ -1870,6 +1870,10 @@ export class ClaudeSessionsProvider implements IProviderSessions {
     const normalizedLimit = limit === null ? null : Math.max(0, limit);
     const { page, hasMore } = sliceTailPage(transcript, normalizedLimit, normalizedOffset);
 
+    const tokenUsage = summarizeClaudeTokenUsage(
+      rawMessages, undefined, getReportedClaudeContextWindow(providerSessionId),
+      { providerSessionId, contextEpoch: contextCompactionsDb.epoch(sessionId) },
+    );
     return {
       messages: page,
       total,
@@ -1879,11 +1883,8 @@ export class ClaudeSessionsProvider implements IProviderSessions {
       // Carried on every page, like the Codex and OpenCode readers do, so the
       // composer's counter tracks the conversation instead of being frozen at
       // whatever it was when the session was opened.
-      tokenUsage: summarizeClaudeTokenUsage(
-        rawMessages,
-        undefined,
-        getReportedClaudeContextWindow(providerSessionId),
-      ),
+      tokenUsage,
+      contextUsage: tokenUsage.contextUsage,
     };
   }
 }

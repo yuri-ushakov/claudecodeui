@@ -7,7 +7,6 @@ import test from 'node:test';
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { parseAgyModelsOutput } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
 import {
-  buildPermissionArgs,
   formatDeniedActionsError,
 } from '@/modules/providers/list/antigravity/antigravity-runtime.provider.js';
 import {
@@ -18,6 +17,8 @@ import {
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
+
+import { buildPermissionArgs } from '../list/antigravity/antigravity-compaction.provider.js';
 
 const PROJECT_PATH = '/tmp/hq-switch-project';
 

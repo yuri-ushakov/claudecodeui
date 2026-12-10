@@ -287,7 +287,7 @@ test('a run settling just before the dispatcher closes does not send', async () 
   });
 });
 
-test('a queued turn waits for the due messages of its session instead of being interrupted by them', async () => {
+test('an admitted queued turn runs before due messages and keeps its lease', async () => {
   await withIsolatedDatabase(async (userId) => {
     for (const [content, ageMs] of [['due first', 120_000], ['due second', 60_000]] as const) {
       scheduledMessagesService.schedule({
@@ -324,10 +324,11 @@ test('a queued turn waits for the due messages of its session instead of being i
 
     initializeScheduledMessageDispatcher(runtime);
     try {
-      for (let i = 0; i < 50 && runs.length < 3; i += 1) {
-        await settle();
-      }
-      assert.deepEqual(runs, ['due first', 'due second', 'queued']);
+      for (let i = 0; i < 50 && runs.length === 0; i += 1) await settle();
+      assert.deepEqual(runs, ['queued']);
+      releaseQueued();
+      for (let i = 0; i < 50 && runs.length < 3; i += 1) await settle();
+      assert.deepEqual(runs, ['queued', 'due first', 'due second']);
       assert.deepEqual(aborts, []);
     } finally {
       releaseQueued();
@@ -731,6 +732,8 @@ test('a turn held open from an earlier pass does not hold back the next pass', a
 
     const firstPass = runDispatchPass(runtime);
     try {
+      for (let i = 0; i < 50 && started.length === 0; i += 1) await settle();
+      assert.deepEqual(started, ['long']);
       scheduledMessagesDb.create({ userId, sessionId: 'third-session', content: 'due elsewhere', options: {}, scheduledFor: new Date(Date.now() - 1_000) });
       sessionDraftsDb.appendQueuedMessage(userId, 'other-session', { content: 'queued elsewhere', attachments: [] });
       sessionDraftsDb.appendQueuedMessage(userId, SESSION_ID, { content: 'queued behind the long turn', attachments: [] });
@@ -773,7 +776,8 @@ test('a queued turn waits while a scheduled send for its session is still going'
       first.release();
       await pass;
     }
-    assert.equal(await dispatchQueuedMessages(runtime), 1);
+    assert.equal(await dispatchQueuedMessages(runtime), 0, 'the original pass sent the queued turn after its scheduled turn ended');
+    assert.equal(sessionDraftsDb.listQueuedMessages(SESSION_ID).length, 0);
   });
 });
 

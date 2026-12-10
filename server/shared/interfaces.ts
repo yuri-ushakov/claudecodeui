@@ -4,6 +4,7 @@ import type {
   CliVersionProbe,
   FetchHistoryOptions,
   FetchHistoryResult,
+  ContextCompactionAdapter,
   LLMProvider,
   McpScope,
   NormalizedMessage,
@@ -104,6 +105,7 @@ export interface IProvider {
    * its absence is what makes "fork session" unavailable.
    */
   readonly fork?: IProviderFork;
+  readonly compaction?: ContextCompactionAdapter;
 }
 
 // ---------------------------
