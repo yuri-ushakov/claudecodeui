@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,6 +11,8 @@ import {
   summarizeClaudeTokenUsage,
 } from '@/modules/providers/services/provider-token-usage.service.js';
 import { AppError } from '@/shared/utils.js';
+
+import { claudeCompaction } from '../list/claude/claude-compaction.provider.js';
 
 function createSessionRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -69,6 +71,35 @@ test('token usage lookup requires only the app-facing session id for Claude', as
   } finally {
     await rm(tempDirectory, { recursive: true, force: true });
   }
+});
+
+test('live Claude reads the new context before the transcript is indexed', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'claude-unindexed-usage-'));
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  t.after(async () => {
+    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.CLAUDE_CONFIG_DIR = root;
+  const projectPath = path.join(root, 'project');
+  const session = createSessionRow({ project_path: projectPath });
+  const file = await claudeCompaction.transcriptPath(session.provider_session_id, projectPath);
+  await mkdir(path.dirname(file), { recursive: true });
+  const timestamp = '2026-12-10T08:00:00.000Z';
+  const rows = [
+    { type: 'system', subtype: 'compact_boundary', uuid: 'real-boundary', timestamp },
+    { type: 'assistant', timestamp, message: { usage: { input_tokens: 100, cache_read_input_tokens: 20 } } },
+  ];
+  await writeFile(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const service = createProviderTokenUsageService({
+    getSessionById: () => session,
+    getReportedClaudeContextWindow: () => 200_000,
+    getContextEpoch: () => 0,
+  });
+  const usage = await service.readCurrentCodexContextUsage(session.session_id, session.provider_session_id, 0);
+  assert.equal(usage?.used, 120);
+  assert.equal(usage?.contextEpoch, Date.parse(timestamp));
 });
 
 test('Codex token usage uses the latest token_count snapshot', async () => {

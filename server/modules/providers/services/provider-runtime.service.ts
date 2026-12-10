@@ -1,3 +1,4 @@
+import { sessionsDb } from '@/modules/database/index.js';
 import { errorMessage } from '@/shared/utils.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
@@ -62,6 +63,7 @@ export function createProviderRuntimeService(
     resolveResumeModel: (sessionId, requestedModel) =>
       dependencies.resolveResumeModel(provider.id, sessionId, requestedModel),
     getProviderModels: async () => dependencies.getProviderModels(provider.id),
+    readTranscriptPath: (sessionId) => sessionsDb.getSessionById(sessionId)?.jsonl_path ?? null,
     readContextUsage: providerTokenUsageService.readCurrentCodexContextUsage,
     async considerAutoCompaction(sessionId, runId, model, usage) {
       const { contextCompactionService } = await import('./context-compaction.service.js');

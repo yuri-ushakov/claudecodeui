@@ -267,6 +267,8 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
             />
             <span className="text-xs text-gray-500 dark:text-gray-400">
               {message.content || t('chat:misc.compacted', 'Compacted')}
+              {['pending', 'ready', 'awaiting_receipt'].includes(message.compact.postHookStatus ?? '')
+                && ` · ${t('chat:misc.compactPostPending')}`}
             </span>
           </div>
           {message.compactSummary && (

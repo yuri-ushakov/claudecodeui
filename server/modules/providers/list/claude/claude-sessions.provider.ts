@@ -30,12 +30,15 @@ import {
   stripAnsiSequences,
   truncateSubagentActivity,
 } from '@/shared/utils.js';
+import { compactionPostStatus } from '@/shared/index.js';
 import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import { getClaudeSDKSessionStartTime } from '@/modules/providers/list/claude/claude-runtime.provider.js';
 import {
   getReportedClaudeContextWindow,
   summarizeClaudeTokenUsage,
 } from '@/modules/providers/services/provider-token-usage.service.js';
+
+import { claudeBoundaryKey } from './claude-compaction.provider.js';
 
 const PROVIDER = 'claude';
 
@@ -1341,6 +1344,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
       ];
 
       if (raw.subtype === 'compact_boundary') {
+        const key = claudeBoundaryKey(raw);
         // `compact_metadata` live, `compactMetadata` on disk.
         const metadata = readObjectRecord(raw.compact_metadata ?? raw.compactMetadata) ?? {};
         const trigger = metadata.trigger === 'manual' ? 'manual' : 'auto';
@@ -1359,6 +1363,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
 
         return compactionRow(said.join(' · '), {
           phase: 'done',
+          ...(key ? { id: key, source: 'claude.transcript' } : {}),
           trigger,
           preTokens,
           postTokens,
@@ -1837,9 +1842,20 @@ export class ClaudeSessionsProvider implements IProviderSessions {
       }
     }
 
+    const operations = new Map(contextCompactionsDb.confirmed(sessionId)
+      .filter((operation) => operation.target.nativeId === providerSessionId)
+      .map((operation) => [operation.boundary!.key, operation]));
     const normalized: NormalizedMessage[] = [];
     for (const raw of rawMessages) {
-      normalized.push(...this.normalizeMessage(raw, sessionId));
+      for (const row of this.normalizeMessage(raw, sessionId)) {
+        const operation = row.compact?.id ? operations.get(row.compact.id) : undefined;
+        if (operation && row.compact) {
+          row.compact.operationId = operation.id;
+          row.compact.postHookStatus = compactionPostStatus(operation);
+          row.compact.error = operation.code;
+        }
+        normalized.push(row);
+      }
     }
 
     for (const msg of normalized) {

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 
-import { render } from '@testing-library/react';
+import { render, waitFor } from '@testing-library/react';
 import { test, vi } from 'vitest';
 
 import '@/modules/i18n';
+import { api } from '@/shared/api';
 import type { Project, ProjectSession, ServerEvent } from '@/shared/types';
 
 /**
@@ -17,6 +18,7 @@ import type { Project, ProjectSession, ServerEvent } from '@/shared/types';
 
 const harness = vi.hoisted(() => ({
   sessionId: 'session-a',
+  isProcessing: false,
   // The websocket context's own function; ChatInterface must pass this one on, not a stand-in.
   subscribe: (_listener: (event: ServerEvent) => void) => () => {},
   useScheduledMessages: vi.fn((_sessionId: string | null, _subscribe?: unknown) => ({
@@ -52,6 +54,7 @@ vi.mock('@/modules/chat/hooks/useChatSessionState', () => ({
   useChatSessionState: () => ({
     chatMessages: [],
     currentSessionId: harness.sessionId,
+    isProcessing: harness.isProcessing,
     setCurrentSessionId: () => {},
     requestLatestMessages: async () => {},
   }),
@@ -62,7 +65,9 @@ vi.mock('@/modules/chat/hooks/useChatComposerState', () => ({
 }));
 vi.mock('@/modules/chat/hooks/useSessionStore', () => ({ useSessionStore: () => ({}) }));
 vi.mock('@/modules/chat/transcript/ChatMessagesPane', () => ({ default: () => null }));
-vi.mock('@/modules/chat/composer/ChatComposer', () => ({ default: () => null }));
+vi.mock('@/modules/chat/composer/ChatComposer', () => ({
+  default: ({ compaction }: { compaction?: { operation?: { phase: string } } }) => <span>{compaction?.operation?.phase}</span>,
+}));
 vi.mock('@/modules/chat/modals/CommandResultModal', () => ({ default: () => null }));
 
 const { default: ChatInterface } = await import('@/modules/chat/ChatInterface');
@@ -90,5 +95,31 @@ test('ChatInterface gives useScheduledMessages the websocket subscribe, so the b
       harness.subscribe,
       'useScheduledMessages must get the websocket context\'s subscribe, or scheduled_messages_changed is never heard',
     );
+  }
+});
+
+test('ChatInterface loads post status for a processing session and refreshes when it settles', async () => {
+  const details = vi.spyOn(api, 'sessionDetails').mockImplementation(async (id) => new Response(JSON.stringify({
+    data: { compaction: { operation: { phase: harness.isProcessing
+      ? id === session.id ? 'post_pending' : 'post_ready' : 'completed' } } },
+  })));
+  const chat = (selectedSession: ProjectSession) => (
+    <ChatInterface isActive selectedProject={project} selectedSession={selectedSession} ws={null} sendMessage={() => {}} />
+  );
+  harness.isProcessing = true;
+  const view = render(chat(session));
+  try {
+    await view.findByText('post_pending');
+    const otherSession = { ...session, id: 'session-b' };
+    view.rerender(chat(otherSession));
+    await view.findByText('post_ready');
+    harness.isProcessing = false;
+    view.rerender(chat(otherSession));
+    await view.findByText('completed');
+    await waitFor(() => assert.deepEqual(details.mock.calls.map(([id]) => id), [session.id, otherSession.id, otherSession.id]));
+  } finally {
+    view.unmount();
+    harness.isProcessing = false;
+    details.mockRestore();
   }
 });

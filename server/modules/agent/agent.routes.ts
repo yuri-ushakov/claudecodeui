@@ -59,6 +59,7 @@ type AgentRouterDependencies = {
   };
   /** The live-run registry the chat socket uses; registering here is what puts an API run on the running-sessions list. */
   runs: Pick<typeof import('../websocket/index.js').chatRunRegistry, 'startRun' | 'completeRunIfCurrent' | 'isProcessing'>;
+  protectsNativeTurn?: typeof import('../providers/index.js').contextCompactionService.protectsNativeTurn;
   queryClaude: ProviderRunFunction;
   queryCursor: ProviderRunFunction;
   queryCodex: ProviderRunFunction;
@@ -1072,8 +1073,16 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
       // response is the run's first audience; a tab that opens the session
       // subscribes as another, and replays what it missed.
       const audience = stream ? new SSEStreamWriter(res) : new ResponseCollector();
+      const nativeCompactionProtected = await dependencies.protectsNativeTurn?.(provider, finalProjectPath);
+      if (nativeCompactionProtected && sessionRow) {
+        const current = sessionGateway.getSessionById(appSessionId);
+        if (current?.provider !== provider || current.provider_session_id !== sessionRow.provider_session_id) {
+          return res.status(409).json({ error: 'The current session context changed.' });
+        }
+      }
       run = runRegistry.startRun({
         appSessionId,
+        nativeCompactionProtected,
         provider,
         providerSessionId: sessionRow?.provider_session_id ?? null,
         connection: audience,

@@ -261,8 +261,14 @@ async function dispatchRun(
   onAdmitted?: () => boolean,
 ): Promise<{ started: boolean; error: string | null; deferred?: boolean }> {
   const provider = session.provider as LLMProvider;
+  const nativeCompactionProtected = await contextCompactionService.protectsNativeTurn(provider, session.project_path);
+  const current = sessionsDb.getSessionById(sessionId);
+  if (current?.provider !== provider || current.provider_session_id !== session.provider_session_id || current.isArchived) {
+    return { started: false, error: 'The current session context changed.', deferred: true };
+  }
 
   const run = chatRunRegistry.startRun({
+    nativeCompactionProtected,
     appSessionId: sessionId,
     provider,
     providerSessionId: session.provider_session_id,
@@ -703,7 +709,12 @@ async function handleChatAbort(
   }
 
   const run = chatRunRegistry.getRun(sessionId);
-  if (typeof data.compactionId === 'string' && contextCompactionService.cancel(sessionId, data.compactionId)) return;
+  if (typeof data.compactionId === 'string') {
+    if (!contextCompactionService.cancel(sessionId, data.compactionId)) {
+      sendProtocolError(ws, 'NO_ACTIVE_RUN', 'That compaction is no longer active.', sessionId);
+    }
+    return;
+  }
   if (!run || run.status !== 'running' || run.compactionId) {
     sendProtocolError(ws, 'NO_ACTIVE_RUN', `Session "${sessionId}" has no active run.`, sessionId);
     return;

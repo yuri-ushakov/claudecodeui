@@ -429,6 +429,13 @@
     "dismiss": "Dismiss failure notice"
   },
   "misc": {
+    "contextUsageUnknown": "Context usage unavailable",
+    "compactPostPending": "Restoring context",
+    "compactAutoUnavailable": "Automatic compaction unavailable",
+    "compactAttachments": "Remove attachments before running /compact.",
+    "compactArguments": "This provider accepts /compact without arguments.",
+    "compactNeedsSession": "Open an existing chat to compact it.",
+    "compactUnavailable": "Could not request compaction.",
     "copyToClipboard": "Copy to clipboard",
     "copyCommand": "Copy command",
     "runningTask": "Running task",

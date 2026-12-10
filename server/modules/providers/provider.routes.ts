@@ -1038,10 +1038,12 @@ router.post(
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(requestId)) {
       throw new AppError('A valid requestId is required.', { code: 'INVALID_COMPACTION_REQUEST_ID', statusCode: 400 });
     }
-    if (Object.keys(req.body).length !== 1) {
-      throw new AppError('This compact endpoint accepts only requestId.', { code: 'INVALID_COMPACTION_REQUEST', statusCode: 400 });
+    const focus: unknown = req.body?.focus;
+    if (Object.keys(req.body).some((key) => key !== 'requestId' && key !== 'focus')
+      || (focus !== undefined && (typeof focus !== 'string' || focus.length > 4_096 || !focus.trim() || focus.includes('\0')))) {
+      throw new AppError('Only requestId and optional compact focus are accepted.', { code: 'INVALID_COMPACTION_REQUEST', statusCode: 400 });
     }
-    res.status(202).json(createApiSuccessResponse(await contextCompactionService.request(sessionId, { requestId })));
+    res.status(202).json(createApiSuccessResponse(await contextCompactionService.request(sessionId, { requestId, ...(typeof focus === 'string' ? { focus } : {}) })));
   }),
 );
 

@@ -293,6 +293,9 @@ export const api = {
   // visible; `cleared` is false when there was no context to clear.
   clearSessionContext: (sessionId: string) =>
     post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/clear-context`),
+  // Accepts a manual compact under the session arbiter, including while another turn holds its slot.
+  compactSession: (sessionId: string, body: { requestId: string; focus?: string }) =>
+    post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/compact`, body),
   // Switches an idle session to another provider while keeping its id and history.
   switchSessionProvider: (
     sessionId: string,

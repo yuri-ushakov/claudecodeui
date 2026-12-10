@@ -43,14 +43,15 @@ const executeBodies = () => fetchMock.mock.calls
   .filter(([url]) => String(url) === '/api/commands/execute')
   .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>);
 
-const renderComposer = () => {
+const renderComposer = (provider: 'claude' | 'codex' = 'claude') => {
   const sent: Array<{ type: string; content?: string }> = [];
+  const addMessage = vi.fn();
   const view = renderHook(() =>
     useChatComposerState({
       selectedProject: PROJECT,
       selectedSession: { id: 'session-existing' },
       currentSessionId: 'session-existing',
-      provider: 'claude',
+      provider,
       permissionMode: 'default',
       cyclePermissionMode: () => undefined,
       resolvePermissionModeForProvider: () => 'default' as PermissionMode,
@@ -62,11 +63,11 @@ const renderComposer = () => {
       sendMessage: (message) => { sent.push(message as { type: string; content?: string }); },
       onSessionEstablished: () => undefined,
       scrollToBottom: () => undefined,
-      addMessage: () => undefined,
+      addMessage,
       setIsUserScrolledUp: () => undefined,
       setPendingPermissionRequests: () => undefined,
     }));
-  return { view, chatSends: () => sent.filter((message) => message.type === 'chat.send') };
+  return { view, addMessage, chatSends: () => sent.filter((message) => message.type === 'chat.send') };
 };
 
 const renderLoadedComposer = async () => {
@@ -113,6 +114,32 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 50));
   vi.unstubAllGlobals();
   localStorage.clear();
+});
+
+const compact = { name: '/compact', description: '', namespace: 'builtin' } as SlashCommand;
+const compactRequests = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/session-existing/compact'));
+
+test('choosing compact from the menu clears its typed prefix after acceptance', async () => {
+  const { view, chatSends } = renderComposer('codex');
+  await act(async () => { view.result.current.setInput('/com'); });
+  await act(async () => { view.result.current.handleCommandSelect(compact, 0, false); });
+  await waitFor(() => assert.equal(view.result.current.input, ''));
+  assert.equal(compactRequests().length, 1);
+  assert.equal(JSON.parse(String(compactRequests()[0][1]?.body)).focus, undefined);
+  assert.deepEqual(chatSends(), []);
+});
+
+test('compact arguments follow server capability and a rejection retains the draft', async () => {
+  const { view, addMessage } = renderComposer('codex');
+  fetchMock.mockImplementation((url) => Promise.resolve(String(url).endsWith('/compact')
+    ? jsonResponse({ error: { code: 'INVALID_COMPACTION_REQUEST', message: 'no arguments' } }, 400)
+    : jsonResponse({ builtIn: [], custom: [], count: 0 })));
+  await act(async () => { view.result.current.setInput('/compact keep the plan'); });
+  await act(async () => { view.result.current.handleCommandSelect(compact, 0, false); });
+  await waitFor(() => assert.ok(addMessage.mock.calls.some(([message]) => message.type === 'error')));
+  assert.equal(compactRequests().length, 1);
+  assert.equal(JSON.parse(String(compactRequests()[0][1]?.body)).focus, 'keep the plan');
+  assert.equal(view.result.current.input, '/compact keep the plan');
 });
 
 test('a multi-line argument reaches the execute request verbatim', async () => {

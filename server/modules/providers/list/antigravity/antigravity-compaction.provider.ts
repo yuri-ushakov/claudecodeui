@@ -1,20 +1,19 @@
 import { execFile } from 'node:child_process';
-import { open, readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 
-import type { AnyRecord, CompactionCursor, ContextCompactionAdapter } from '@/shared/index.js';
+import type { AnyRecord, ContextCompactionAdapter } from '@/shared/index.js';
 import { runOwnedProcess } from '@/shared/index.js';
-import { sanitizeLeafDirectoryName } from '@/shared/utils.js';
+import { compactionTranscriptCursor, readCompactionTranscriptAfter, sanitizeLeafDirectoryName } from '@/shared/utils.js';
 
 import { resolveProjectAdditionalDirectories } from '../../shared/project-additional-dirs.js';
 
 const execute = promisify(execFile);
 const CLI_VERSION = '1.5.28';
 let windowCatalog: { raw: string | undefined; windows: ReadonlyMap<string, number> } | undefined;
-const TAIL_LIMIT = 256 * 1024;
 const EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/;
 let versionProbe: { result: Promise<string | null>; expires: number; path: string | undefined } | undefined;
 
@@ -119,56 +118,6 @@ export function buildAntigravityArgs({
   return args;
 }
 
-/** Runtime and core pin the native file before operations whose evidence must follow it. */
-export async function antigravityCursor(file: string): Promise<CompactionCursor | null> {
-  try {
-    const info = await stat(file);
-    return info.isFile() ? { dev: info.dev, ino: info.ino, offset: info.size } : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Reads a bounded append range. Post verification may use complete lines of its prefix. */
-export async function antigravityAfter(
-  file: string, cursor: CompactionCursor, limit = TAIL_LIMIT, prefix = false,
-) {
-  const handle = await open(file, 'r').catch(() => null);
-  if (!handle) return null;
-  try {
-    const { dev, ino, size } = await handle.stat();
-    const appended = size - cursor.offset;
-    if (dev !== cursor.dev || ino !== cursor.ino || appended < 0 || (!prefix && appended > limit)) return null;
-    const length = Math.min(appended, limit);
-    if (length === 0) return [];
-    const buffer = Buffer.alloc(length + Number(cursor.offset > 0));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, Math.max(0, cursor.offset - 1));
-    if (bytesRead !== buffer.length || (cursor.offset > 0 && buffer[0] !== 10)
-      || (!prefix && buffer.at(-1) !== 10)) return null;
-
-    const rows: Array<{ entry: AnyRecord; cursor: CompactionCursor }> = [];
-    let start = Number(cursor.offset > 0);
-    for (let end = start; end < buffer.length; end += 1) {
-      if (buffer[end] !== 10) continue;
-      const line = buffer.toString('utf8', start, end).trim();
-      if (line) {
-        const entry: unknown = JSON.parse(line);
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-        rows.push({
-          entry,
-          cursor: { dev, ino, offset: cursor.offset + end + 1 - Number(cursor.offset > 0) },
-        });
-      }
-      start = end + 1;
-    }
-    return rows;
-  } catch {
-    return null;
-  } finally {
-    await handle.close();
-  }
-}
-
 /** Checks the compact-specific disk signature for the adapter and history reader. */
 export function isAntigravityCompactBoundary(entry: AnyRecord): boolean {
   return entry.type === 'CHECKPOINT' && entry.source === 'SYSTEM' && entry.status === 'DONE'
@@ -180,7 +129,7 @@ export function isAntigravityCompactBoundary(entry: AnyRecord): boolean {
 export const antigravityCompaction: ContextCompactionAdapter = {
   mode: 'in-place',
   transcriptPath: getAntigravityTranscriptPath,
-  cursor: antigravityCursor,
+  cursor: compactionTranscriptCursor,
   verifiedWindow(version, model) {
     if (version !== CLI_VERSION || !model) return null;
     const raw = process.env.CLOUDCLI_VERIFIED_MODEL_WINDOWS;
@@ -300,7 +249,7 @@ export const antigravityCompaction: ContextCompactionAdapter = {
     };
   },
   async boundary(target, cursor, limit) {
-    const rows = await antigravityAfter(target.transcriptPath, cursor, limit);
+    const rows = await readCompactionTranscriptAfter(target.transcriptPath, cursor, limit);
     const matches = rows?.filter(({ entry }) => isAntigravityCompactBoundary(entry));
     if (matches?.length !== 1) return null;
     return { key: String(matches[0].entry.step_index), cursor: matches[0].cursor };

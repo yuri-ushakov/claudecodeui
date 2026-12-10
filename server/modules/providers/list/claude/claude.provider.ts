@@ -17,7 +17,10 @@ import type {
   IProviderSessions,
 } from '@/shared/interfaces.js';
 
+import { claudeCompaction } from './claude-compaction.provider.js';
+
 export class ClaudeProvider extends AbstractProvider {
+  readonly compaction = claudeCompaction;
   readonly runtime: IProviderRuntime = claudeRuntime;
   readonly models: IProviderModels = new ClaudeProviderModels();
   readonly mcp = new ClaudeMcpProvider();

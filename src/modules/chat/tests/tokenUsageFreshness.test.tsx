@@ -92,3 +92,34 @@ describe('token usage on a history page', () => {
     });
   });
 });
+
+it('retains new-epoch usage and distinct boundaries across two tabs and a session switch', async () => {
+  const base = {
+    state: 'known', used: 330_000, window: 400_000,
+    source: 'codex.rollout', sampledAt: '2026-01-01T00:00:00.000Z', providerSessionId: 'codex-native', contextEpoch: 1,
+  };
+  const after = { ...base, used: 35_009, sampledAt: '2026-01-01T00:00:02.000Z', contextEpoch: 2 };
+  const currentRows = ['first', 'second'].map((id): NormalizedMessage => ({
+    ...message, id, provider: 'codex', content: 'Compacted', compact: { id, phase: 'done' },
+  }));
+  const first = await loadStore();
+  const second = await loadStore();
+  respondWith({ messages: currentRows, total: 2, hasMore: false, contextUsage: base });
+
+  await act(async () => {
+    for (const tab of [first, second]) {
+      tab.result.current.setActiveSession('session-1');
+      tab.result.current.appendRealtime('session-1', { ...currentRows[1], id: 'live-second' });
+      tab.result.current.updateTokenUsage('session-1', { contextUsage: after });
+      await tab.result.current.fetchFromServer('session-1', { limit: 2, offset: 0 });
+    }
+    first.result.current.setActiveSession('another-session');
+    first.result.current.updateTokenUsage('another-session', { contextUsage: { ...base, providerSessionId: 'other' } });
+    first.result.current.setActiveSession('session-1');
+  });
+  for (const tab of [first, second]) {
+    const slot = tab.result.current.getSessionSlot('session-1');
+    assert.deepEqual(slot?.merged.map(({ compact }) => compact?.id), ['first', 'second']);
+    assert.deepEqual(slot?.tokenUsage, { contextUsage: after });
+  }
+});

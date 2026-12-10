@@ -20,6 +20,7 @@ import path from 'path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { ElicitationRequest, ElicitationResult, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
+import { contextCompactionsDb } from '@/modules/database/index.js';
 import {
   createNotificationEvent,
   notifyBackgroundWorkCompleted,
@@ -63,6 +64,7 @@ import type {
 } from '@/shared/types.js';
 import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
 
+import { claudeBoundaryKey } from './claude-compaction.provider.js';
 import { BG_WAIT_CEILING_MS as HELD_BG_WAIT_CEILING_MS } from './claude-hold-ceilings.js';
 
 // The notifications module is still JavaScript, and its defaults (`dedupeKey = null`)
@@ -259,14 +261,19 @@ function applyClaudeEffort(sdkOptions: AnyRecord, resolvedEffort: string | undef
 }
 
 /**
- * The pid of the CLI process behind an SDK query, for the log; `?` when the
- * SDK does not expose it (a test double, or a query not spawned yet).
+ * The PID of the CLI process behind an SDK query, when the SDK exposes it.
  * @param {Object|null} queryInstance - SDK query
- * @returns {number|string}
+ * @returns {number|undefined}
  */
 function processPid(queryInstance: (ClaudeQuery & { transport?: { process?: { pid?: number } } }) | null) {
   const pid = queryInstance?.transport?.process?.pid;
-  return typeof pid === 'number' ? pid : '?';
+  return typeof pid === 'number' ? pid : undefined;
+}
+
+/** Used by the compaction adapter to identify a retained CLI and check whether it is serving a turn. */
+export function getClaudeHeldWriter(sessionId: string) {
+  const held = getHeldSession(sessionId);
+  return held && { pid: processPid(held.instance), isTurnActive: held.busy };
 }
 
 function createRequestId() {
@@ -1093,7 +1100,7 @@ async function buildPromptMessages(command: string, images: unknown, files: unkn
  * @param {Array<Object>} messages - SDKUserMessage records to send
  * @returns {{ stream: AsyncIterable, release: () => void, push: (message: unknown) => boolean }}
  */
-function createHeldPromptStream(messages: unknown[]) {
+function createHeldPromptStream(messages: unknown[], start?: () => boolean) {
   // Messages pushed while parked, waiting for the CLI to read them.
   const pending: unknown[] = [];
   let released = false;
@@ -1115,6 +1122,7 @@ function createHeldPromptStream(messages: unknown[]) {
   };
 
   const stream = (async function* () {
+    if (start?.() === false) return;
     // The turn's own prompt always goes out, as it did before steering existed.
     for (const message of messages) {
       yield message;
@@ -1279,7 +1287,8 @@ export async function queryClaudeSDK(
   // starting a fresh one per message. The chat gateway resolves the tool
   // policy against the user's server-side preferences before the turn gets
   // here, so every device sees the same answer.
-  const keepSessionAlive = Boolean(options.toolsSettings?.keepSessionAlive);
+  const managedCompact = typeof options.managedCompact === 'function' ? options.managedCompact : null;
+  const keepSessionAlive = Boolean(options.toolsSettings?.keepSessionAlive || (managedCompact && getHeldSession(sessionKey()!)));
   // An edited message rewinds the conversation, and a rewind is a startup
   // option (`resume` + `resumeSessionAt`): only a fresh process can do it.
   const rewindsConversation = Boolean(options.resumeAnchorId || options.resumeFromScratch);
@@ -1395,7 +1404,7 @@ export async function queryClaudeSDK(
   const logHeldDecision = (decision: string, previous: HeldClaudeSession | null, mismatches: string[] = [], instance: ClaudeQuery | null = queryInstance) => {
     const previousNote = previous ? `previous=held(age=${previous.ageSeconds ?? '?'}s)` : 'previous=none';
     const mismatchNote = mismatches.length > 0 ? ` mismatch=${mismatches.join(',')}` : '';
-    console.log(`[Claude SDK] held: session=${sessionKey()} turn=${options.turnSource || 'unknown'} pid=${processPid(instance)} keepSessionAlive=${keepSessionAlive} policy=${options.toolsSettingsSource || 'client'} ${previousNote} decision=${decision}${mismatchNote}`);
+    console.log(`[Claude SDK] held: session=${sessionKey()} turn=${options.turnSource || 'unknown'} pid=${processPid(instance) ?? '?'} keepSessionAlive=${keepSessionAlive} policy=${options.toolsSettingsSource || 'client'} ${previousNote} decision=${decision}${mismatchNote}`);
   };
 
   // Delivers a message into this run while its turn is going. Priority `next`
@@ -1479,7 +1488,9 @@ export async function queryClaudeSDK(
     // held session's writer relay rather than this one turn's writer.
     const previous = getHeldSession(sessionKey()!);
     const mismatches = previous && keepSessionAlive && !rewindsConversation ? previous.mismatches(fingerprint) : [];
-    const reusable = previous && keepSessionAlive && !rewindsConversation && previous.matches(fingerprint) ? previous : null;
+    const reusable = previous && keepSessionAlive && !rewindsConversation
+      && (previous.matches(fingerprint) || (managedCompact && previous.fingerprint.cwd === options.cwd)) ? previous : null;
+    if (managedCompact && previous && !reusable) throw new Error('The held session cannot compact in this working directory.');
     if (!reusable && sessionKey()) {
       if (previous) {
         // A held process this turn cannot continue on. It is ended for good:
@@ -1513,7 +1524,7 @@ export async function queryClaudeSDK(
       heldTurnReserved = true;
       queryInstance = reusable.instance;
       try {
-        await reusable.applyTurn({
+        if (!managedCompact) await reusable.applyTurn({
           model: sdkOptions.model,
           permissionMode: sdkOptions.permissionMode,
           allowedTools: sdkOptions.allowedTools,
@@ -1719,7 +1730,7 @@ export async function queryClaudeSDK(
       // gets this turn's messages and nothing more.
       let heldPrompt = heldSession
         ? { stream: heldSession.promptStream(), release: () => {}, push: (_message: unknown) => false }
-        : createHeldPromptStream(promptMessages);
+        : createHeldPromptStream(promptMessages, options.managedCompactStart);
       releasePromptStream = heldPrompt.release;
       pushPromptMessage = heldPrompt.push;
       try {
@@ -1739,7 +1750,7 @@ export async function queryClaudeSDK(
         heldPrompt.release();
         heldSession?.close();
         heldSession = null;
-        heldPrompt = createHeldPromptStream(promptMessages);
+        heldPrompt = createHeldPromptStream(promptMessages, options.managedCompactStart);
         releasePromptStream = heldPrompt.release;
         pushPromptMessage = heldPrompt.push;
         queryInstance = createQuery({
@@ -1766,11 +1777,21 @@ export async function queryClaudeSDK(
       };
     }
     const servingQuery = queryInstance;
+    const usageStartedAt = Date.now();
+    const initialContext = sessionId && providerSessionId
+      ? await context.readContextUsage?.(sessionId, providerSessionId, 0).catch(() => null) : null;
+    let contextEpoch = initialContext?.contextEpoch ?? 0;
+    let afterBoundary = false;
+    let usageRevision = 0;
     logHeldDecision(heldDecision, previous, mismatches);
 
     // Track the query instance for abort capability
     if (sessionKey()) {
       addSession(sessionKey()!, queryInstance, ws, closeProcess, heldSession, steerIntoTurn);
+      if (managedCompact) {
+        const pid = processPid(queryInstance);
+        if (pid) options.managedCompactPid?.(pid);
+      }
     }
 
     // Settles a turn whose `result` has arrived: tells the client the turn is
@@ -1905,6 +1926,14 @@ export async function queryClaudeSDK(
       }
 
       // Transform and normalize message via adapter
+      managedCompact?.(message);
+      const boundary = claudeBoundaryKey(message);
+      if (boundary) {
+        contextEpoch += 1;
+        afterBoundary = true;
+        lastSentTokenBudget = null;
+        assistantBudgetSent = false;
+      }
       const transformedMessage = transformMessage(message);
       const sid = capturedSessionId || sessionId || null;
 
@@ -1956,20 +1985,40 @@ export async function queryClaudeSDK(
         // The reading stands; only the window it is measured against was wrong.
         tokenBudgetData = { ...(lastSentTokenBudget as TokenBudget), total: turnContextWindow };
       }
-      if (tokenBudgetData) {
-        if (message.type === 'assistant') {
-          assistantBudgetSent = true;
+      if (!managedCompact && message.type === 'assistant' && !message.parent_tool_use_id
+        && message.message?.model !== '<synthetic>' && tokenBudgetData?.used && sessionId && turnWriter.isCurrentRun?.()) {
+        const operation = contextCompactionsDb.active(sessionId);
+        if (operation?.phase === 'post_ready' && operation.provider === 'claude' && !operation.code
+          && operation.target.nativeId === capturedSessionId) {
+          contextCompactionsDb.update(operation, { phase: 'completed', nativeWriterPid: undefined });
+          sessionHistoryCache.invalidate(sessionId);
         }
-        lastSentTokenBudget = tokenBudgetData;
-        ws.send(createNormalizedMessage({
-          kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData,
-          contextUsage: contextUsageSample({
-            used: assistantBudgetSent ? tokenBudgetData.used || null : null,
-            window: reportedContextWindow ?? null, source: 'claude.sdk', sampledAt: new Date().toISOString(),
-            providerSessionId: capturedSessionId || providerSessionId || null, contextEpoch: 0,
-          }),
-          sessionId: capturedSessionId || sessionId || null, provider: 'claude',
+      }
+      if (tokenBudgetData || boundary) {
+        if (message.type === 'assistant' && tokenBudgetData) assistantBudgetSent = true;
+        if (tokenBudgetData) lastSentTokenBudget = tokenBudgetData;
+        const providerSession = capturedSessionId || providerSessionId || null;
+        const sample = contextUsageSample({
+          used: assistantBudgetSent && !afterBoundary ? tokenBudgetData?.used || null : null,
+          window: reportedContextWindow ?? null, source: 'claude.sdk', sampledAt: new Date().toISOString(),
+          providerSessionId: providerSession, contextEpoch,
+        });
+        const publish = (occupancy: typeof sample) => ws.send(createNormalizedMessage({
+          kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData ?? undefined,
+          contextUsage: occupancy, sessionId: capturedSessionId || sessionId || null, provider: 'claude',
         }));
+        if (boundary) publish({ ...sample, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' });
+        if (afterBoundary && sessionId && providerSession && context.readContextUsage) {
+          const revision = ++usageRevision;
+          void context.readContextUsage(sessionId, providerSession, usageStartedAt, mainThreadModel ?? undefined).catch(() => null).then((canonical) => {
+            if (revision === usageRevision) {
+              if (canonical) contextEpoch = canonical.contextEpoch;
+              if (canonical || !boundary) publish(canonical ?? { ...sample, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' });
+            }
+          });
+        } else if (!boundary) {
+          publish(sample);
+        }
       }
 
       if (startsBackgroundWork(message)) {
@@ -2027,6 +2076,10 @@ export async function queryClaudeSDK(
       // handler stays attached afterwards for whatever the process pushes
       // between turns, and it answers the session's idle timer with whether
       // it is still holding for background work.
+      if (managedCompact && options.managedCompactStart?.() === false) {
+        if (heldTurnReserved) heldSession.cancelReservation();
+        return;
+      }
       await heldSession.runTurn({
         promptMessages,
         onMessage: handleTurnMessage,

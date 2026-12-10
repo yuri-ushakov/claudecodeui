@@ -11,6 +11,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 import { api } from '@/shared/api';
 import type { LLMProvider, NormalizedMessage } from '@/shared/types';
+import { mergeContextTokenBudget } from '@/shared/utils';
 import { sideQuestionStore } from '@/modules/chat/hooks/useSideQuestions';
 import { removeOptimisticUserEchoes } from '@/modules/chat/utils/sessionMessageReconciliation';
 import {
@@ -120,8 +121,10 @@ async function requestSessionHistoryPage(
     total: typeof data.total === 'number' ? data.total : messages.length,
     hasMore: Boolean(data.hasMore),
     ...(
-      data && typeof data === 'object' && 'tokenUsage' in data
-        ? { tokenUsage: data.tokenUsage }
+      data.contextUsage
+        ? { tokenUsage: { ...data.tokenUsage, contextUsage: data.contextUsage } }
+        : data && typeof data === 'object' && 'tokenUsage' in data
+          ? { tokenUsage: data.tokenUsage }
         : {}
     ),
   };
@@ -269,7 +272,7 @@ function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedM
   const out: NormalizedMessage[] = [];
   for (const m of merged) {
     const prev = out[out.length - 1];
-    if (prev) {
+    if (prev && !m.compact && !prev.compact) {
       if (prev.kind === 'stream_delta' && m.kind === 'text' && m.role === 'assistant') {
         const ps = (prev.content || '').trim();
         const ms = (m.content || '').trim();
@@ -310,12 +313,15 @@ function pruneRealtimeSupersededByServer(
   }
 
   const serverIds = new Set(serverMessages.map((message) => message.id));
+  const boundaries = new Set(serverMessages.flatMap((row) => row.compact?.id ? [row.compact.id] : []));
   const reconciledRealtimeMessages = removeOptimisticUserEchoes(serverMessages, realtimeMessages);
 
   return reconciledRealtimeMessages.filter((message) => {
-    if (serverIds.has(message.id)) {
+    if (serverIds.has(message.id) || (message.compact?.id && boundaries.has(message.compact.id))) {
       return false;
     }
+
+    if (message.compact) return true;
 
     if (message.kind === 'stream_delta' || message.id === `__streaming_${message.sessionId}`) {
       if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
@@ -354,12 +360,10 @@ function computeMerged(server: NormalizedMessage[], realtime: NormalizedMessage[
   }
 
   const serverIds = new Set(server.map((message) => message.id));
+  const compactIds = new Set(server.flatMap((message) => message.compact?.id ? [message.compact.id] : []));
   const reconciledRealtime = removeOptimisticUserEchoes(server, realtime);
   const extra = reconciledRealtime.filter((message) => {
-    if (serverIds.has(message.id)) {
-      return false;
-    }
-    return true;
+    return !serverIds.has(message.id) && (!message.compact?.id || !compactIds.has(message.compact.id));
   });
 
   if (extra.length === 0) {
@@ -525,7 +529,7 @@ async function refreshLatestSlotFromServer(
     latestPage.tokenUsage !== undefined
     && !hasEquivalentTokenUsage(latestPage.tokenUsage, slot.tokenUsage)
   ) {
-    slot.tokenUsage = latestPage.tokenUsage;
+    slot.tokenUsage = mergeContextTokenBudget(slot.tokenUsage, latestPage.tokenUsage);
     changed = true;
   }
 
@@ -622,7 +626,7 @@ export function useSessionStore() {
         );
         recomputeMergedIfNeeded(slot);
         if (data.tokenUsage !== undefined) {
-          slot.tokenUsage = data.tokenUsage;
+          slot.tokenUsage = mergeContextTokenBudget(slot.tokenUsage, data.tokenUsage);
         }
 
         notify(sessionId);
@@ -692,7 +696,7 @@ export function useSessionStore() {
           slot.offset = slot.serverMessages.length;
           prependedCount = olderMerge.prependedCount;
           if (data.tokenUsage !== undefined) {
-            slot.tokenUsage = data.tokenUsage;
+            slot.tokenUsage = mergeContextTokenBudget(slot.tokenUsage, data.tokenUsage);
           }
           recomputeMergedIfNeeded(slot);
           changed = true;
@@ -756,13 +760,23 @@ export function useSessionStore() {
     notify(sessionId);
   }, [notify]);
 
+  // Live and history use the same session slot, including when its tab is in the background.
+  const updateTokenUsage = useCallback((sessionId: string, usage: unknown) => {
+    const slot = getSlot(sessionId);
+    slot.tokenUsage = mergeContextTokenBudget(slot.tokenUsage, usage);
+    return slot.tokenUsage as Record<string, unknown> | null;
+  }, [getSlot]);
+
   const appendRealtime = useCallback((sessionId: string, msg: NormalizedMessage) => {
     const slot = getSlot(sessionId);
     const normalizedMessage =
       msg.sessionId === sessionId
         ? msg
         : { ...msg, sessionId };
-    let updated = [...slot.realtimeMessages, normalizedMessage];
+    const boundaryId = normalizedMessage.compact?.operationId ?? normalizedMessage.compact?.id;
+    const prior = boundaryId ? slot.realtimeMessages.filter((message) =>
+      (message.compact?.operationId ?? message.compact?.id) !== boundaryId) : slot.realtimeMessages;
+    let updated = [...prior, normalizedMessage];
     if (updated.length > MAX_REALTIME_MESSAGES) {
       updated = updated.slice(-MAX_REALTIME_MESSAGES);
     }
@@ -878,6 +892,7 @@ export function useSessionStore() {
     fetchFromServer,
     fetchMore,
     appendRealtime,
+    updateTokenUsage,
     truncateAt,
     refreshLatestFromServer,
     setActiveSession,
@@ -887,7 +902,7 @@ export function useSessionStore() {
     getMessages,
     getSessionSlot,
   }), [
-    fetchFromServer, fetchMore, appendRealtime, truncateAt, refreshLatestFromServer,
+    fetchFromServer, fetchMore, appendRealtime, updateTokenUsage, truncateAt, refreshLatestFromServer,
     setActiveSession, isStale, updateStreaming, finalizeStreaming,
     getMessages, getSessionSlot,
   ]);

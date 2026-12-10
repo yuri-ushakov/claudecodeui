@@ -1,7 +1,7 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import type { Project, ProjectSession, QuickSettingsTab, SlashCommand } from '@/shared/types';
+import type { ContextUsageSample, Project, ProjectSession, QuickSettingsTab, SlashCommand } from '@/shared/types';
 
 //----------------- DEPLOYMENT MODE ------------
 
@@ -270,3 +270,21 @@ export const getQuickSettingsTabId = (tab: QuickSettingsTab): string => `quick-s
 
 /** DOM id of the tabpanel a quick settings tab controls; pairs with `getQuickSettingsTabId`. */
 export const getQuickSettingsTabPanelId = (tab: QuickSettingsTab): string => `quick-settings-tabpanel-${tab}`;
+
+
+//----------------- CONTEXT OCCUPANCY ------------
+
+/** Orders live and persisted usage within the same native context and preserves legacy billing fields. */
+export function mergeContextTokenBudget(previous: unknown, incoming: unknown): Record<string, unknown> | null {
+  const current = previous && typeof previous === 'object' ? previous as Record<string, unknown> : null;
+  const candidate = incoming && typeof incoming === 'object' ? incoming as Record<string, unknown> : null;
+  const before = current?.contextUsage as ContextUsageSample | undefined;
+  const next = candidate?.contextUsage as ContextUsageSample | undefined;
+  if (!next) return before ? { ...candidate, contextUsage: before } : candidate;
+  if (!before || before.providerSessionId !== next.providerSessionId) return candidate;
+  if (before.contextEpoch > next.contextEpoch
+    || (before.contextEpoch === next.contextEpoch && before.sampledAt
+      && (!next.sampledAt || Date.parse(before.sampledAt) > Date.parse(next.sampledAt)))) return current;
+  return candidate;
+}
+// ---------------------------

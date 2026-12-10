@@ -17,7 +17,10 @@ import type {
   IProviderSessions,
 } from '@/shared/interfaces.js';
 
+import { codexCompaction } from './codex-compaction.provider.js';
+
 export class CodexProvider extends AbstractProvider {
+  readonly compaction = codexCompaction;
   readonly runtime: IProviderRuntime = codexRuntime;
   readonly models: IProviderModels = new CodexProviderModels();
   readonly mcp = new CodexMcpProvider();

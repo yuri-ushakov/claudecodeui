@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
 import { ClaudeSessionsProvider } from '@/modules/providers/list/claude/claude-sessions.provider.js';
 import { CLAUDE_PREDEFINED_MODELS } from '@/modules/providers/list/claude/claude-models.provider.js';
 import { getHeldSession, releaseHeldSession } from '@/modules/providers/list/claude/claude-held-session.js';
@@ -15,7 +19,12 @@ import {
   queryClaudeSDK,
   resolveToolApproval,
 } from '@/modules/providers/list/claude/claude-runtime.provider.js';
-import type { AnyRecord, NormalizedMessage, ProviderRuntimeContext } from '@/shared/types.js';
+import type { AnyRecord, CompactionExecution, ContextCompaction, NormalizedMessage, ProviderRuntimeContext } from '@/shared/types.js';
+
+import { claudeCompaction } from '../list/claude/claude-compaction.provider.js';
+import { contextCompactionService } from '../services/context-compaction.service.js';
+import { providerRuntimeService } from '../services/provider-runtime.service.js';
+import { sessionsService } from '../services/sessions.service.js';
 
 /**
  * With "keep session alive" on, one CLI process serves every turn of a
@@ -726,3 +735,159 @@ test('hq: held MCP elicitation follows chat and unattended API turns in both dir
     assert.equal(script.released(), false);
   });
 });
+
+test('managed Claude compact uses the retained SDK process and requires a boundary and successful post hook', async () => {
+  await withConversation('app-managed-claude', async ({ script, turn, sessionId, cwd, context }) => {
+    context.resolveProviderSessionId = () => NATIVE_ID;
+    const first = turn(createWriter());
+    for (let attempt = 0; script.starts() === 0 && attempt < 200; attempt += 1) await settle();
+    assert.equal(script.starts(), 1);
+    script.emit(init());
+    script.emit(say('first answer'));
+    script.emit(result());
+    await first;
+    assert.equal(script.starts(), 1);
+
+    const transcriptPath = path.join(cwd, 'test-transcript.jsonl');
+    await writeFile(transcriptPath, '{"type":"user"}\n');
+    const cursor = await claudeCompaction.cursor(transcriptPath);
+    assert.ok(cursor);
+    const operation: ContextCompaction = {
+      id: 'op', appSessionId: sessionId, provider: 'claude', epoch: 0, trigger: 'manual',
+      target: { nativeId: NATIVE_ID, cwd, transcriptPath, focus: 'keep the plan', model: null, effort: null, permissionMode: null },
+      sourceTurn: null, nonce: 'nonce', nativeCursor: cursor, boundary: null,
+      phase: 'executing', sequence: 0, code: null, hasHooks: true, streamConfirmed: false,
+      postAttempts: 0, postPayload: null, delivery: null, retryAt: 0, rearmed: false, updatedAt: Date.now(),
+    };
+    const run = providerRuntimeService.run;
+    providerRuntimeService.run = (_provider, command, options, writer) => queryClaudeSDK(command, options, writer, context);
+    try {
+      const hook = { type: 'system', hook_event: 'SessionStart', hook_name: 'SessionStart:compact', hook_id: 'post', session_id: NATIVE_ID };
+      const boundary = { type: 'system', subtype: 'compact_boundary', session_id: NATIVE_ID, uuid: 'native-boundary' };
+      const observations: CompactionExecution[] = [];
+      const compact = claudeCompaction.runManaged!(
+        operation, new AbortController().signal, createWriter(), () => {},
+        async (value) => { observations.push(value); },
+      );
+      for (let attempt = 0; script.stdin.length < 2 && attempt < 200; attempt += 1) await settle();
+      assert.equal(script.starts(), 1);
+      assert.match(JSON.stringify(script.stdin.at(-1)), /\/compact keep the plan/);
+      script.emit({ ...hook, subtype: 'hook_started' });
+      script.emit(boundary);
+      await appendFile(transcriptPath, JSON.stringify(boundary) + '\n');
+      script.emit({ ...hook, subtype: 'hook_response', outcome: 'success', exit_code: 0, stdout: 'private restore context' });
+      script.emit({ ...result(), is_error: false });
+      await compact;
+      assert.deepEqual(observations, [{
+        streamConfirmed: true, nativePostReady: true, boundaryKey: 'native-boundary', code: null,
+      }]);
+      assert.equal((await claudeCompaction.boundary(operation.target, cursor))?.key, 'native-boundary');
+      assert.equal(getHeldSession(sessionId)?.closed, false);
+      assert.equal(script.interrupts(), 0);
+    } finally {
+      providerRuntimeService.run = run;
+    }
+  });
+});
+
+for (const action of ['resolve', 'clear', 'switch']) {
+  test(`held Claude allows ${action} after a native hook fails`, async (t) => {
+    await withConversation(`app-held-${action}`, async ({ script, turn, sessionId, cwd, context }) => {
+      const previousEnv = { DATABASE_PATH: process.env.DATABASE_PATH, CLOUDCLI_COMPACTION_ROOTS: process.env.CLOUDCLI_COMPACTION_ROOTS };
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)', '--', 'claude', '--resume', NATIVE_ID],
+        { stdio: 'ignore' });
+      const childExit = once(child, 'close');
+      const transcriptPath = path.join(cwd, 'transcript.jsonl');
+      try {
+        closeConnection();
+        process.env.DATABASE_PATH = path.join(cwd, 'test.db');
+        process.env.CLOUDCLI_COMPACTION_ROOTS = JSON.stringify([cwd]);
+        await initializeDatabase();
+        await mkdir(path.join(cwd, '.cloudcli'));
+        await mkdir(path.join(cwd, '.claude'));
+        await writeFile(path.join(cwd, '.claude/settings.json'), '{"autoCompactWindow":300000}');
+        await writeFile(path.join(cwd, '.cloudcli/compaction.json'), JSON.stringify({
+          version: 1, enabled: true,
+          hooks: { preCompact: { executable: 'hook', args: [] }, sessionStartCompact: { executable: 'hook', args: [] } },
+        }));
+        await writeFile(path.join(cwd, 'hook'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+        await writeFile(transcriptPath, '{"type":"user"}\n');
+        sessionsDb.createAppSession(sessionId, 'claude', cwd);
+        sessionsDb.assignProviderSessionId(sessionId, NATIVE_ID);
+        sessionsDb.updateSessionTranscriptPath(sessionId, transcriptPath);
+        context.resolveProviderSessionId = () => NATIVE_ID;
+        t.mock.method(claudeCompaction, 'probe', async () => '2.1.337');
+        const run: typeof providerRuntimeService.run = (_provider, command, options, writer) =>
+          queryClaudeSDK(command, options, writer, context);
+        t.mock.method(providerRuntimeService, 'run', run);
+
+        const waitFor = async (ready: () => boolean) => {
+          for (let attempt = 0; !ready() && attempt < 200; attempt += 1) await settle();
+          assert.ok(ready());
+        };
+        const first = turn(createWriter());
+        await waitFor(() => script.stdin.length === 1);
+        script.emit(init());
+        script.emit(result());
+        await first;
+        const held = getHeldSession(sessionId)!;
+        Object.assign(held.instance!, { transport: { process: { pid: child.pid } } });
+
+        await contextCompactionService.request(sessionId, { requestId: 'reject-pre' });
+        await waitFor(() => script.stdin.length === 2);
+        script.emit({ ...result(), is_error: true });
+        await waitFor(() => chatRunRegistry.getRun(sessionId)?.status !== 'running');
+        assert.equal(contextCompactionsDb.latest(sessionId)?.phase, 'failed');
+        assert.equal(contextCompactionsDb.latest(sessionId)?.code, 'COMPACT_NATIVE_REJECTED');
+        assert.equal(contextCompactionsDb.latest(sessionId)?.nativeWriterPid, undefined);
+        assert.equal(chatRunRegistry.blocksCompactionTurn(sessionId), false);
+
+        const { compactionId } = await contextCompactionService.request(sessionId, { requestId: 'fail-post' });
+        await waitFor(() => script.stdin.length === 3);
+        const executing = contextCompactionsDb.latest(sessionId)!;
+        assert.equal(executing.nativeWriterPid, child.pid);
+        assert.equal(await claudeCompaction.hasLiveWriter(executing), true);
+        await assert.rejects(sessionsService.clearSessionContext(sessionId), { code: 'SESSION_BUSY' });
+        const boundary = { type: 'system', subtype: 'compact_boundary', session_id: NATIVE_ID, uuid: 'boundary' };
+        const hook = { type: 'system', hook_event: 'SessionStart', hook_name: 'SessionStart:compact', hook_id: 'post', session_id: NATIVE_ID };
+        await appendFile(transcriptPath, JSON.stringify(boundary) + '\n');
+        script.emit(boundary);
+        script.emit({ ...hook, subtype: 'hook_started' });
+        script.emit({ ...hook, subtype: 'hook_response', outcome: 'error', exit_code: 2 });
+        script.emit({ ...result(), is_error: false });
+        await waitFor(() => chatRunRegistry.getRun(sessionId)?.status !== 'running');
+        const pending = contextCompactionsDb.latest(sessionId)!;
+        assert.equal(pending.code, 'COMPACT_POST_UNCERTAIN');
+        assert.equal(pending.nativeWriterPid, undefined);
+        assert.equal(await claudeCompaction.hasLiveWriter({ ...pending, nativeWriterPid: child.pid }), false);
+        assert.equal(held.closed, false);
+
+        if (action === 'resolve') {
+          const resolved = await contextCompactionService.resolve(sessionId, compactionId, 'resolve-uncertain');
+          assert.equal(resolved.phase, 'completed');
+          assert.equal(chatRunRegistry.blocksCompactionTurn(sessionId), false);
+          assert.equal(held.closed, false);
+        } else {
+          if (action === 'clear') {
+            assert.equal((await sessionsService.clearSessionContext(sessionId)).cleared, true);
+          } else {
+            assert.equal((await sessionsService.switchSessionProvider(sessionId, { provider: 'codex' })).switched, true);
+          }
+          assert.equal(held.closed, true);
+          assert.equal(chatRunRegistry.blocksCompactionTurn(sessionId), false);
+          assert.equal(sessionsDb.getSessionById(sessionId)?.provider_session_id, null);
+        }
+        assert.equal(script.starts(), 1);
+      } finally {
+        child.kill();
+        await childExit;
+        chatRunRegistry.clearAll();
+        closeConnection();
+        for (const [key, value] of Object.entries(previousEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+  });
+}

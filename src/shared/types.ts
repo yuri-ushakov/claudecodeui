@@ -374,12 +374,41 @@ export type SubagentActivity = {
  * The token counts and duration only come with a boundary.
  */
 export type CompactionInfo = {
+  id?: string;
+  source?: string;
+  operationId?: string;
+  postHookStatus?: string;
   phase: 'running' | 'done' | 'failed';
   trigger?: 'manual' | 'auto';
   preTokens?: number;
   postTokens?: number;
   durationMs?: number;
   error?: string | null;
+};
+
+/** Provider occupancy tied to one native context and one measured request. */
+export type ContextUsageSample = {
+  state: 'known' | 'stale' | 'unknown';
+  used: number | null;
+  window: number | null;
+  source: string;
+  sampledAt: string | null;
+  providerSessionId: string | null;
+  contextEpoch: number;
+  reason?: string;
+};
+
+/** Capabilities and latest durable operation for the selected chat. */
+export type SessionCompactionMetadata = {
+  optedIn: boolean;
+  available: boolean;
+  reason: string | null;
+  acceptsArguments: boolean;
+  autoAvailable: boolean;
+  autoReason: string | null;
+  autoThreshold: number | null;
+  configuredThreshold?: number;
+  operation: { id: string; phase: string; code: string | null; postStatus: string } | null;
 };
 
 /** Where a background task — a spawned agent, a workflow run or a backgrounded command — stands: `stopped` is one whose session process ended before it reported, so no outcome exists and none is coming. */
@@ -665,6 +694,7 @@ export type NormalizedMessage = {
   tokens?: number;
   canInterrupt?: boolean;
   tokenBudget?: unknown;
+  contextUsage?: ContextUsageSample;
   requestId?: string;
   input?: unknown;
   context?: unknown;

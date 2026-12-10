@@ -977,28 +977,32 @@ export function useChatSessionState({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatMessages.length, isActive, isLoadingSessionMessages, searchTarget]);
 
+  const { updateTokenUsage } = sessionStore;
+
   // Initial token usage fetch for providers with file-backed usage data.
   useEffect(() => {
     if (!selectedSession?.id) {
       setTokenBudget(null);
       return;
     }
+    let active = true;
+    const sessionId = selectedSession.id;
     const fetchInitialTokenUsage = async () => {
       try {
         // The provider module resolves storage and provider details from the session id.
-        const response = await api.providers.sessionTokenUsage(selectedSession.id);
+        const response = await api.providers.sessionTokenUsage(sessionId);
         if (response.ok) {
           const payload = await response.json();
-          setTokenBudget(payload.data ?? null);
-        } else {
-          setTokenBudget(null);
-        }
+          if (active && activeSessionIdRef.current === sessionId) {
+            setTokenBudget(updateTokenUsage(sessionId, payload.data ?? null));
+          }        }
       } catch (error) {
         console.error('Failed to fetch initial token usage:', error);
       }
     };
-    fetchInitialTokenUsage();
-  }, [selectedSession?.id]);
+    void fetchInitialTokenUsage();
+    return () => { active = false; };
+  }, [selectedSession?.id, updateTokenUsage]);
 
   const visibleMessages = useMemo(() => {
     if (chatMessages.length <= visibleMessageCount) return chatMessages;
