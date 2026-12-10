@@ -156,3 +156,30 @@ test('two boundaries in one Codex turn survive pagination and a fresh connection
     assert.deepEqual(oldest.contextUsage, usage);
   });
 });
+
+test('an absent developer item is retried only after its writer exits', async () => {
+  await scratch('absent', async (file) => {
+    const { operation } = await requestAndSettle();
+    assert.equal(operation.code, 'COMPACT_POST_UNCERTAIN');
+    assert.equal(await codexCompaction.postReceipt?.(operation), 'absent');
+    const hasLiveWriter = codexCompaction.hasLiveWriter;
+    try {
+      codexCompaction.hasLiveWriter = async () => true;
+      await contextCompactionService.dispatch('app-codex');
+      assert.equal(contextCompactionsDb.active('app-codex')?.deliveryAttempts, 1);
+      assert.equal(await readFile(file + '.calls', 'utf8'), 'compact\ninject\n');
+    } finally {
+      codexCompaction.hasLiveWriter = hasLiveWriter;
+    }
+
+    await contextCompactionService.dispatch('app-codex');
+    await contextCompactionService.dispatch('app-codex');
+    await contextCompactionService.dispatch('app-codex');
+    const afterRetry = contextCompactionsDb.active('app-codex');
+    assert.equal(afterRetry?.nonce, operation.nonce);
+    assert.equal(afterRetry?.deliveryAttempts, 2);
+    assert.equal(afterRetry?.code, 'COMPACT_POST_UNCERTAIN');
+    assert.equal(await readFile(file + '.calls', 'utf8'), 'compact\ninject\ninject\n');
+    assert.equal(await readFile(path.join(path.dirname(file), 'post-count'), 'utf8'), 'x');
+  });
+});
