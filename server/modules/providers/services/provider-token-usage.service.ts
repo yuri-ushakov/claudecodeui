@@ -5,6 +5,10 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
+import {
+  getAntigravityContextWindow,
+  getAntigravityTranscriptPath,
+} from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
 import { sessionsDb } from '@/modules/database/index.js';
 import type { AnyRecord } from '@/shared/types.js';
 import { AppError, getOpenCodeDatabasePath } from '@/shared/utils.js';
@@ -453,6 +457,56 @@ export function createProviderTokenUsageService(
           breakdown: { input: 0, output: 0 },
           unsupported: true,
           message: 'Token usage tracking not available for Cursor sessions',
+        };
+      }
+
+      if (session.provider === 'antigravity') {
+        const transcriptPath = session.jsonl_path && dependencies.fileExists(session.jsonl_path)
+          ? session.jsonl_path
+          : getAntigravityTranscriptPath(providerSessionId);
+        if (!dependencies.fileExists(transcriptPath)) {
+          return {
+            used: 0,
+            total: getAntigravityContextWindow(session.model),
+            inputTokens: 0,
+            outputTokens: 0,
+            breakdown: { input: 0, output: 0 },
+          };
+        }
+        const tail = await dependencies.readTextFileTail(transcriptPath, TOKEN_USAGE_TAIL_BYTES);
+        const lines = tail.content.split('\n');
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          const line = lines[i].trim();
+          if (!line) continue;
+          try {
+            const entry = JSON.parse(line) as AnyRecord;
+            if (entry.type !== 'PLANNER_RESPONSE') continue;
+            const inputTokens = readUsageNumber(entry.input_tokens);
+            const cacheReadTokens = readUsageNumber(entry.cache_read_tokens);
+            const outputTokens = readUsageNumber(entry.output_tokens);
+            if (inputTokens > 0 || cacheReadTokens > 0 || outputTokens > 0) {
+              return {
+                used: inputTokens + cacheReadTokens + outputTokens,
+                total: getAntigravityContextWindow(typeof entry.model === 'string' ? entry.model : session.model),
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                breakdown: {
+                  input: inputTokens + cacheReadTokens,
+                  output: outputTokens,
+                },
+              };
+            }
+          } catch {
+            // skip malformed lines
+          }
+        }
+        return {
+          used: 0,
+          total: getAntigravityContextWindow(session.model),
+          inputTokens: 0,
+          outputTokens: 0,
+          breakdown: { input: 0, output: 0 },
         };
       }
 

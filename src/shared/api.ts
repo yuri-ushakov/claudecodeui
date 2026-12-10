@@ -293,6 +293,11 @@ export const api = {
   // visible; `cleared` is false when there was no context to clear.
   clearSessionContext: (sessionId: string) =>
     post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/clear-context`),
+  // Switches an idle session to another provider while keeping its id and history.
+  switchSessionProvider: (
+    sessionId: string,
+    body: { provider: string; model?: string | null; effort?: string | null; permissionMode?: string | null },
+  ) => post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/switch-provider`, body),
   renameSession: (sessionId: string, summary: string) =>
     put(`/api/providers/sessions/${sessionId}`, { summary }),
   // What one agent of a workflow run did, read from its transcript on demand

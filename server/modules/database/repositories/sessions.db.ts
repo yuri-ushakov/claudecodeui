@@ -393,22 +393,102 @@ export const sessionsDb = {
   },
 
   /**
-   * The provider sessions a session's context was cleared off, oldest first:
+   * Switches a session to another provider in one transaction.
+   *
+   * If the session already ran under the previous provider, that transcript is
+   * preserved as a read-only `provider_switched` segment so the conversation
+   * history stays visible above the switch marker, while the next turn starts a
+   * fresh provider session under `targetProvider`.
+   */
+  switchProviderSessionContext(
+    sessionId: string,
+    targetProvider: string,
+    options: { model?: string | null; effort?: string | null; permissionMode?: string | null } = {},
+  ): { previousProvider: string; switched: boolean } | null {
+    const db = getConnection();
+
+    return db.transaction(() => {
+      const session = db
+        .prepare('SELECT provider, provider_session_id, jsonl_path FROM sessions WHERE session_id = ?')
+        .get(sessionId) as Pick<SessionRow, 'provider' | 'provider_session_id' | 'jsonl_path'> | undefined;
+      if (!session) {
+        return null;
+      }
+
+      if (session.provider === targetProvider) {
+        db.prepare(
+          `UPDATE sessions
+           SET model = COALESCE(?, model),
+               effort = COALESCE(?, effort),
+               permission_mode = COALESCE(?, permission_mode),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE session_id = ?`
+        ).run(
+          options.model ?? null,
+          options.effort ?? null,
+          options.permissionMode ?? null,
+          sessionId,
+        );
+        return { previousProvider: session.provider, switched: false };
+      }
+
+      if (session.provider_session_id) {
+        sessionsDb.markProviderSessionSuperseded({
+          providerSessionId: session.provider_session_id,
+          provider: session.provider,
+          sessionId,
+          jsonlPath: session.jsonl_path,
+          reason: 'provider_switched',
+        });
+      }
+
+      db.prepare(
+        `UPDATE sessions
+         SET provider = ?,
+             provider_session_id = NULL,
+             jsonl_path = NULL,
+             model = ?,
+             effort = ?,
+             permission_mode = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE session_id = ?`
+      ).run(
+        targetProvider,
+        options.model ?? null,
+        options.effort ?? null,
+        options.permissionMode ?? null,
+        sessionId,
+      );
+
+      return { previousProvider: session.provider, switched: true };
+    })();
+  },
+
+  /**
+   * The provider sessions a session's context was cleared or switched off, oldest first:
    * the earlier parts of its conversation, in the order they happened.
    */
   getClearedContextSegments(sessionId: string): ClearedContextSegment[] {
     const db = getConnection();
     const rows = db
       .prepare(
-        `SELECT provider_session_id, jsonl_path, created_at FROM superseded_provider_sessions
-         WHERE session_id = ? AND reason = 'context_cleared'
+        `SELECT provider, provider_session_id, jsonl_path, reason, created_at FROM superseded_provider_sessions
+         WHERE session_id = ? AND reason IN ('context_cleared', 'provider_switched')
          ORDER BY created_at ASC, rowid ASC`
       )
-      .all(sessionId) as Array<{ provider_session_id: string; jsonl_path: string | null; created_at: string }>;
+      .all(sessionId) as Array<{
+        provider: string;
+        provider_session_id: string;
+        jsonl_path: string | null;
+        reason: string;
+        created_at: string;
+      }>;
 
     return rows.map((row) => ({
+      provider: row.provider as ClearedContextSegment['provider'],
       providerSessionId: row.provider_session_id,
       jsonlPath: row.jsonl_path,
+      reason: row.reason === 'provider_switched' ? 'provider_switched' : 'context_cleared',
       clearedAt: normalizeTimestamp(row.created_at) ?? row.created_at,
     }));
   },
@@ -427,7 +507,7 @@ export const sessionsDb = {
     sessionId: string;
     jsonlPath: string | null;
     /** Defaults to 'edit': a discarded version, never read back as history. */
-    reason?: 'edit' | 'context_cleared';
+    reason?: 'edit' | 'context_cleared' | 'provider_switched';
   }): void {
     const db = getConnection();
     db.prepare(
@@ -872,6 +952,27 @@ export const sessionsDb = {
    * Used by the session synchronizer to find rows whose transcript has been
    * deleted underneath the index.
    */
+  listSessionsByProvider(provider: string): SessionRow[] {
+    const db = getConnection();
+    const rows = db
+      .prepare(
+        `SELECT ${SESSION_ROW_COLUMNS}
+         FROM sessions
+         WHERE provider = ?`
+      )
+      .all(provider) as SessionRow[];
+    return normalizeSessionRows(rows);
+  },
+
+  updateSessionTranscriptPath(sessionId: string, jsonlPath: string): void {
+    const db = getConnection();
+    db.prepare(
+      `UPDATE sessions
+       SET jsonl_path = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE session_id = ?`
+    ).run(jsonlPath, sessionId);
+  },
+
   getSessionsWithTranscriptPath(): Array<{ session_id: string; jsonl_path: string }> {
     const db = getConnection();
     return db

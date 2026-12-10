@@ -812,6 +812,18 @@ export function useProjectsState({
         }
         return mergeProjectSelectionMetadata(previousProject, upsert.project);
       });
+
+      // Keep the open session's provider in sync when switched in-place.
+      setSelectedSession((previousSession) => {
+        if (!previousSession || previousSession.id !== upsert.sessionId) {
+          return previousSession;
+        }
+        const nextProvider = upsert.provider ?? upsert.session?.__provider;
+        if (!nextProvider || previousSession.__provider === nextProvider) {
+          return previousSession;
+        }
+        return { ...previousSession, __provider: nextProvider, provider: nextProvider };
+      });
     };
 
     /**

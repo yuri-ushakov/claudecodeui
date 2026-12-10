@@ -15,7 +15,7 @@ import { EraserIcon, PaperclipIcon, MessageSquareIcon, XIcon, Loader2, PencilIco
 import { useVoiceInput } from '@/modules/chat/hooks/useVoiceInput';
 import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
-import type { AttachmentRejection, BackgroundSendChoice, BackgroundSendPrompt, PendingSteer, QueuedDraft, ScheduledMessage, SlashCommand,SessionActivity,PendingPermissionRequest,PermissionMode,ProviderModelOption } from '@/shared/types';
+import type { AttachmentRejection, BackgroundSendChoice, BackgroundSendPrompt, LLMProvider, PendingSteer, QueuedDraft, ScheduledMessage, SlashCommand, SessionActivity, PendingPermissionRequest, PermissionMode, ProviderModelOption, ProviderModelsDefinition } from '@/shared/types';
 import {
   PromptInput,
   PromptInputHeader,
@@ -66,6 +66,9 @@ type ChatComposerProps = {
   permissionMode: PermissionMode;
   availablePermissionModes: PermissionMode[];
   onSelectPermissionMode: (mode: PermissionMode) => void;
+  provider?: LLMProvider;
+  providerModelCatalog?: Partial<Record<LLMProvider, ProviderModelsDefinition>>;
+  onSwitchProvider?: (targetProvider: LLMProvider, targetModel: string) => void;
   providerLabel: string;
   effort: string;
   availableEffortOptions: NonNullable<ProviderModelOption['effort']>['values'];
@@ -156,6 +159,9 @@ export default function ChatComposer({
   permissionMode,
   availablePermissionModes,
   onSelectPermissionMode,
+  provider,
+  providerModelCatalog,
+  onSwitchProvider,
   providerLabel,
   effort,
   availableEffortOptions,
@@ -554,6 +560,10 @@ export default function ChatComposer({
             />
 
             <ComposerModelMenu
+              provider={provider}
+              providerModelCatalog={providerModelCatalog}
+              onSwitchProvider={onSwitchProvider}
+              canSwitchProvider={!isLoading}
               effort={effort}
               effortOptions={availableEffortOptions}
               onSelectEffort={onSelectEffort}

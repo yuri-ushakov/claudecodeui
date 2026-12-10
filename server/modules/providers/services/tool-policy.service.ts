@@ -29,6 +29,7 @@ const POLICY_PREFERENCE_KEYS: Record<string, string> = {
   cursor: 'cursorPermissions',
   codex: 'codexPermissions',
   opencode: 'opencodePermissions',
+  antigravity: 'antigravityPermissions',
 };
 
 export type ToolPolicySource = 'server' | 'client';

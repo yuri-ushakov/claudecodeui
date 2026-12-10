@@ -495,6 +495,31 @@ const addProviderModelEffortColumns = (db: Database): void => {
   addColumnToTableIfNotExists(db, 'provider_models', columnNames, 'effort_default', 'TEXT DEFAULT NULL');
 };
 
+/** Rebuilds provider_models when its CHECK constraint predates the `antigravity` provider. */
+const allowAntigravityInProviderModels = (db: Database): void => {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_models'")
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql || row.sql.includes("'antigravity'")) {
+    return;
+  }
+  console.log('Running migration: Updating provider_models CHECK constraint to allow antigravity');
+  db.transaction(() => {
+    db.exec('ALTER TABLE provider_models RENAME TO provider_models__old');
+    db.exec(PROVIDER_MODELS_TABLE_SCHEMA_SQL);
+    db.exec(`
+      INSERT INTO provider_models (id, provider, model_id, model_name, sort_order, created_at, updated_at, effort_values, effort_default)
+      SELECT id, provider, model_id, model_name, sort_order, created_at, updated_at, effort_values, effort_default
+      FROM provider_models__old
+    `);
+    db.exec('DROP TABLE provider_models__old');
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_provider_models_provider_order
+      ON provider_models(provider, sort_order, id)
+    `);
+  })();
+};
+
 const ensureProjectsForSessionPaths = (db: Database): void => {
   if (!tableExists(db, 'sessions')) {
     return;
@@ -543,6 +568,7 @@ export const runMigrations = (db: Database) => {
       ON provider_models(provider, sort_order, id)
     `);
     addProviderModelEffortColumns(db);
+    allowAntigravityInProviderModels(db);
     db.exec(USER_PREFERENCES_TABLE_SCHEMA_SQL);
     db.exec(SESSION_DRAFTS_TABLE_SCHEMA_SQL);
     db.exec(SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL);

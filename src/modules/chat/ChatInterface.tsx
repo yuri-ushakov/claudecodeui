@@ -9,6 +9,7 @@ import PermissionContext from '@/modules/chat/context/PermissionContext';
 import { MarkdownWorkspaceContext } from '@/modules/chat/context/MarkdownWorkspaceContext';
 import { TranscriptSessionContext } from '@/modules/chat/context/TranscriptSessionContext';
 import { api } from '@/shared/api';
+import { writeSelectedProvider } from '@/shared/selectedProvider';
 import type {
   ChatMessage,
   LLMProvider,
@@ -480,6 +481,51 @@ function ChatInterface({
     }
   }, [provider, selectProviderEffort]);
 
+  const handleSwitchProvider = useCallback(async (targetProvider: LLMProvider, targetModel: string) => {
+    if (targetProvider === provider) {
+      pickProviderModel(targetProvider, targetModel);
+      return;
+    }
+    const sessionId = currentSessionId || selectedSession?.id || null;
+    if (!sessionId) {
+      setProvider(targetProvider);
+      writeSelectedProvider(targetProvider);
+      pickProviderModel(targetProvider, targetModel);
+      return;
+    }
+
+    try {
+      const response = await api.switchSessionProvider(sessionId, {
+        provider: targetProvider,
+        model: targetModel,
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(payload?.error?.message || payload?.message || `HTTP ${response.status}`);
+      }
+      setProvider(targetProvider);
+      writeSelectedProvider(targetProvider);
+      setTokenBudget(null);
+      await requestLatestMessages(sessionId, true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addMessage({
+        type: 'error',
+        content: `Failed to switch provider: ${message}`,
+        timestamp: Date.now(),
+      });
+    }
+  }, [
+    addMessage,
+    currentSessionId,
+    pickProviderModel,
+    provider,
+    requestLatestMessages,
+    selectedSession?.id,
+    setProvider,
+    setTokenBudget,
+  ]);
+
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve enough bottom space to keep the floating status tab from
   // overlapping the last message.
@@ -492,7 +538,9 @@ function ChatInterface({
         ? t('messageTypes.codex')
         : provider === 'opencode'
             ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
-          : t('messageTypes.claude');
+          : provider === 'antigravity'
+              ? t('messageTypes.antigravity', { defaultValue: 'Antigravity' })
+            : t('messageTypes.claude');
 
   if (!selectedProject) {
     return (
@@ -600,6 +648,9 @@ function ChatInterface({
           permissionMode={permissionMode}
           availablePermissionModes={availablePermissionModes}
           onSelectPermissionMode={selectPermissionMode}
+          provider={provider}
+          providerModelCatalog={providerModelCatalog}
+          onSwitchProvider={handleSwitchProvider}
           providerLabel={selectedProviderLabel}
           effort={currentProviderEffort}
           availableEffortOptions={currentProviderEffortOptions}

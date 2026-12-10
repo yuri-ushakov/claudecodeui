@@ -40,13 +40,17 @@ export default function AgentsSettingsTab({
   ), [selectedAgent]);
 
   const visibleAgents = useMemo<AgentProvider[]>(() => {
-    return ['claude', 'cursor', 'codex', 'opencode'];
+    return ['claude', 'antigravity', 'cursor', 'codex', 'opencode'];
   }, []);
 
   const agentContextById = useMemo<AgentContextByProvider>(() => ({
     claude: {
       authStatus: providerAuthStatus.claude,
       onLogin: () => onProviderLogin('claude'),
+    },
+    antigravity: {
+      authStatus: providerAuthStatus.antigravity,
+      onLogin: () => onProviderLogin('antigravity'),
     },
     cursor: {
       authStatus: providerAuthStatus.cursor,
@@ -62,6 +66,7 @@ export default function AgentsSettingsTab({
     },
   }), [
     onProviderLogin,
+    providerAuthStatus.antigravity,
     providerAuthStatus.claude,
     providerAuthStatus.codex,
     providerAuthStatus.cursor,

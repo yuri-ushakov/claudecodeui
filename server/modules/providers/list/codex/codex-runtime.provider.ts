@@ -29,6 +29,7 @@ import type { SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from 
 
 import { codexAppServer } from './codex-app-server.client.js';
 import { createCodexProcessEnv, resolveCodexCli } from './codex-cli.js';
+import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
 
 type ActiveCodexSession = {
   thread: Thread;
@@ -332,6 +333,7 @@ async function queryCodex(
       ? new Codex({ codexPathOverride: cli.executablePath, env: createCodexProcessEnv(cli) })
       : new Codex();
 
+    const extraDirectories = resolveProjectAdditionalDirectories(workingDirectory, options.additionalDirectories);
     const threadOptions: ThreadOptions = {
       workingDirectory,
       skipGitRepoCheck: true,
@@ -339,6 +341,7 @@ async function queryCodex(
       approvalPolicy,
       model: resolvedModel,
       modelReasoningEffort: resolvedEffort,
+      ...(extraDirectories.length > 0 ? { additionalDirectories: extraDirectories } : {}),
     };
 
     if (providerSessionId) {

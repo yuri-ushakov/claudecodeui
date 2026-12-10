@@ -188,7 +188,8 @@ async function readClearedContextSegment(
   projectPath: string,
   segment: ClearedContextSegment,
 ): Promise<NormalizedMessage[]> {
-  const providerSessions = providerRegistry.resolveProvider(provider).sessions;
+  const segmentProvider = (segment.provider ?? provider) as LLMProvider;
+  const providerSessions = providerRegistry.resolveProvider(segmentProvider).sessions;
   const loadFull = () => providerSessions.fetchHistory(sessionId, {
     limit: null,
     offset: 0,
@@ -201,26 +202,29 @@ async function readClearedContextSegment(
   // path — it would fall back to the session's current transcript and read
   // the wrong conversation. The path is missing only for a session cleared
   // before the indexer saw its file, and only until the indexer does.
-  const readsTranscriptFile = provider === 'claude' || provider === 'codex';
+  const readsTranscriptFile = segmentProvider === 'claude' || segmentProvider === 'codex' || segmentProvider === 'antigravity';
   const full = readsTranscriptFile && !segment.jsonlPath
     ? null
     : await sessionHistoryCache.getFullHistory({
-      sessionId: `${sessionId}\u0000${segment.providerSessionId}`,
+      sessionId: `${sessionId}\u0000${segmentProvider}\u0000${segment.providerSessionId}`,
       transcriptPath: segment.jsonlPath,
       loadFull,
     }) ?? await loadFull();
 
   const messages: NormalizedMessage[] = (full?.messages ?? [])
     .map((message) => ({ ...message, transcriptAnchorId: undefined }));
+  const dividerContent = segment.reason === 'provider_switched'
+    ? `Provider switched from ${segmentProvider} (new context)`
+    : 'Context cleared';
   messages.push(createNormalizedMessage({
     // Stable across reads, so the client can tell it already has this row.
-    id: `context_cleared_${segment.providerSessionId}`,
+    id: `context_cleared_${segmentProvider}_${segment.providerSessionId}`,
     sessionId,
     timestamp: segment.clearedAt,
-    provider,
+    provider: segmentProvider,
     kind: 'text',
     role: 'assistant',
-    content: 'Context cleared',
+    content: dividerContent,
     contextCleared: true,
   }));
   return messages;
@@ -742,6 +746,103 @@ export const sessionsService = {
     }
 
     return { sessionId, cleared };
+  },
+
+  /**
+   * Switches an existing idle session to another provider while keeping the
+   * same app session id, sidebar entry, pin, and visible transcript history.
+   *
+   * The previous provider's transcript is preserved as a read-only
+   * `provider_switched` segment above a divider, and the next turn starts a
+   * fresh provider session under `targetProvider`.
+   */
+  async switchSessionProvider(
+    sessionId: string,
+    input: {
+      provider: LLMProvider;
+      model?: string | null;
+      effort?: string | null;
+      permissionMode?: string | null;
+    },
+  ): Promise<{
+    sessionId: string;
+    previousProvider: LLMProvider;
+    provider: LLMProvider;
+    model: string | null;
+    effort: string | null;
+    permissionMode: string | null;
+    switched: boolean;
+  }> {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    const currentProvider = session.provider as LLMProvider;
+    const targetProvider = input.provider;
+    // Validate target provider is registered.
+    providerRegistry.resolveProvider(targetProvider);
+
+    const { runtime: oldRuntime, sessionSynchronizer: oldSync } = providerRegistry.resolveProvider(currentProvider);
+    const assertIdle = () => {
+      const hasBackgroundWork = (oldRuntime.listBackgroundWork?.() ?? [])
+        .some((entry) => entry.sessionId === sessionId);
+      if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork) {
+        throw new AppError('Wait for the session to finish, or stop it, before switching providers.', {
+          code: 'SESSION_BUSY',
+          statusCode: 409,
+        });
+      }
+    };
+    assertIdle();
+
+    if (currentProvider !== targetProvider && session.provider_session_id && !session.jsonl_path) {
+      try {
+        await oldSync.synchronize(new Date(session.created_at));
+      } catch (error) {
+        console.warn(`[Sessions] Could not index session ${sessionId} before switching provider:`, error);
+      }
+    }
+
+    assertIdle();
+
+    const targetCapabilities = providerCapabilitiesService.getProviderCapabilities(targetProvider);
+    const requestedPerm = input.permissionMode ?? null;
+    const resolvedPermissionMode = requestedPerm && targetCapabilities.permissionModes.includes(requestedPerm)
+      ? requestedPerm
+      : targetCapabilities.defaultPermissionMode;
+
+    const result = sessionsDb.switchProviderSessionContext(sessionId, targetProvider, {
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+      permissionMode: resolvedPermissionMode,
+    });
+    if (!result) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    if (result.switched) {
+      oldRuntime.discardSessionContext?.(sessionId);
+      sessionHistoryCache.invalidate(sessionId);
+    }
+    await broadcastSessionUpserted(sessionId);
+
+    const updated = sessionsDb.getSessionById(sessionId);
+    return {
+      sessionId,
+      previousProvider: result.previousProvider as LLMProvider,
+      provider: targetProvider,
+      model: updated?.model ?? input.model ?? null,
+      effort: updated?.effort ?? input.effort ?? null,
+      permissionMode: updated?.permission_mode ?? resolvedPermissionMode,
+      switched: result.switched,
+    };
   },
 
   async fetchHistory(

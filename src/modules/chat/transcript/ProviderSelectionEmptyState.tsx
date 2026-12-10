@@ -28,6 +28,7 @@ import { writeSelectedProvider } from '@/shared/selectedProvider';
 
 const PROVIDER_META: { id: LLMProvider; name: string }[] = [
   { id: "claude", name: "Anthropic" },
+  { id: "antigravity", name: "Antigravity" },
   { id: "codex", name: "OpenAI" },
   { id: "cursor", name: "Cursor" },
   { id: "opencode", name: "OpenCode" },
@@ -75,6 +76,7 @@ function getModelConfig(
 
 function getProviderDisplayName(p: LLMProvider) {
   if (p === "claude") return "Claude";
+  if (p === "antigravity") return "Antigravity";
   if (p === "cursor") return "Cursor";
   if (p === "codex") return "Codex";
   if (p === "opencode") return "OpenCode";
@@ -328,6 +330,10 @@ export default function ProviderSelectionEmptyState({
                 opencode: t("providerSelection.readyPrompt.opencode", {
                   model: providerModels.opencode,
                   defaultValue: "Ready with OpenCode {{model}}",
+                }),
+                antigravity: t("providerSelection.readyPrompt.antigravity", {
+                  model: providerModels.antigravity,
+                  defaultValue: "Ready with Antigravity {{model}}",
                 }),
               }[provider]
             }

@@ -340,6 +340,7 @@ const parseProvider = (value: unknown): LLMProvider => {
     || normalized === 'codex'
     || normalized === 'cursor'
     || normalized === 'opencode'
+    || normalized === 'antigravity'
   ) {
     return normalized;
   }
@@ -1097,6 +1098,28 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = parseSessionId(req.params.sessionId);
     const result = await sessionsService.clearSessionContext(sessionId);
+    res.json(createApiSuccessResponse(result));
+  }),
+);
+
+// Switches an idle session to another provider while keeping its id and history.
+router.post(
+  '/sessions/:sessionId/switch-provider',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const provider = parseProvider(body.provider);
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
+    const effort = typeof body.effort === 'string' && body.effort.trim() ? body.effort.trim() : null;
+    const permissionMode = typeof body.permissionMode === 'string' && body.permissionMode.trim()
+      ? body.permissionMode.trim()
+      : null;
+    const result = await sessionsService.switchSessionProvider(sessionId, {
+      provider,
+      model,
+      effort,
+      permissionMode,
+    });
     res.json(createApiSuccessResponse(result));
   }),
 );

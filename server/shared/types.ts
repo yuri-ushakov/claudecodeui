@@ -66,7 +66,7 @@ export type AuthenticatedWebSocketRequest = IncomingMessage & {
  * Use this as the source of truth whenever a function or payload needs to identify
  * a specific LLM integration.
  */
-export type LLMProvider = 'claude' | 'codex' | 'cursor' | 'opencode';
+export type LLMProvider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'antigravity';
 
 /**
  * One selectable model row in a provider model catalog.
@@ -508,8 +508,10 @@ export type SessionPinRecord = {
  * are read-only: nothing resumes, edits or forks from them.
  */
 export type ClearedContextSegment = {
+  provider?: LLMProvider;
   providerSessionId: string;
   jsonlPath: string | null;
+  reason?: 'context_cleared' | 'provider_switched';
   clearedAt: string;
 };
 
