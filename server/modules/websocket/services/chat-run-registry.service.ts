@@ -1,4 +1,6 @@
-import { sessionsDb } from '@/modules/database/index.js';
+import { randomUUID } from 'node:crypto';
+
+import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import { ChatSessionWriter } from '@/modules/websocket/services/chat-session-writer.service.js';
 import { broadcastSessionUpserted } from '@/modules/websocket/services/session-upsert-broadcast.service.js';
 import { WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
@@ -25,6 +27,8 @@ type ChatRunStatus = 'running' | 'completed';
  *   can replay exactly the events it missed via `chat.subscribe`.
  */
 type ChatRun = {
+  id: string;
+  compactionId?: string;
   appSessionId: string;
   provider: LLMProvider;
   providerSessionId: string | null;
@@ -189,7 +193,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
   // emits the terminal `complete` immediately, but the killed runtime may
   // still emit its own `complete` from its exit handler moments later.
   // Whichever arrives first wins; the duplicate is dropped here.
-  if (message.kind === 'complete' && run.status === 'completed') {
+  if (runs.get(run.appSessionId) !== run || (message.kind === 'complete' && run.status === 'completed')) {
     return null;
   }
 
@@ -209,6 +213,10 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     run.completedAt = Date.now();
     evictRunLater(run);
     notifyRunSettled(run.appSessionId);
+    const source = slotSource;
+    if (source) queueMicrotask(() => {
+      if (slotSource === source) void chatRunRegistry.requestSlotPass(run.appSessionId);
+    });
   }
 
   run.events.push(outbound);
@@ -219,14 +227,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
   return outbound;
 }
 
-/**
- * Fired when a run reaches its terminal `complete` and the session goes idle.
- *
- * The queued-message dispatcher subscribes so a message the user queued during
- * a turn is sent as soon as that turn ends, instead of waiting for the next
- * poll. Listeners run on a microtask so a throwing subscriber cannot break the
- * event that settled the run.
- */
+/** Terminal-run observers. Dispatch goes through the registry slot pass. */
 const settledListeners = new Set<(appSessionId: string) => void>();
 
 export function onRunSettled(listener: (appSessionId: string) => void): () => void {
@@ -263,7 +264,8 @@ function notifyRunSettled(appSessionId: string): void {
  * happens first wins; later calls with the same id are no-ops.
  */
 function recordProviderSessionId(run: ChatRun, providerSessionId: string): void {
-  if (!providerSessionId || run.providerSessionId === providerSessionId) {
+  if (runs.get(run.appSessionId) !== run || run.status !== 'running'
+    || !providerSessionId || run.providerSessionId === providerSessionId) {
     return;
   }
 
@@ -289,6 +291,14 @@ function recordProviderSessionId(run: ChatRun, providerSessionId: string): void 
   }
 }
 
+type SlotSource = (sessionId: string) => Promise<number>;
+
+type CompactSource = (sessionId: string) => Promise<boolean>;
+let slotSource: SlotSource | null = null;
+let compactSource: CompactSource | null = null;
+let hasWaitingMessages: ((sessionId: string) => boolean) | null = null;
+const slotPasses = new Map<string, { repeat: boolean }>();
+
 /**
  * Registry of live provider runs keyed by the stable app session id.
  *
@@ -298,6 +308,62 @@ function recordProviderSessionId(run: ChatRun, providerSessionId: string): void 
  * regardless of which provider runtime produced them.
  */
 export const chatRunRegistry = {
+  /** Registers the ordered message sources used by settled runs and the poll. */
+  installSlotSource(compact: CompactSource, source: SlotSource, waiting: (sessionId: string) => boolean): () => void {
+    slotSource = source;
+    compactSource = compact;
+    hasWaitingMessages = waiting;
+    return () => {
+      if (slotSource === source) {
+        slotSource = null;
+        compactSource = null;
+        hasWaitingMessages = null;
+      }
+    };
+  },
+
+  /** Common keyed pass. A signal during a pass requests one fresh check after it. */
+  async requestSlotPass(appSessionId: string, source?: SlotSource, compact?: CompactSource): Promise<number> {
+    const existing = slotPasses.get(appSessionId);
+    if (existing) {
+      existing.repeat = true;
+      return 0;
+    }
+    const pass = { repeat: false };
+    slotPasses.set(appSessionId, pass);
+    let count = 0;
+    try {
+      do {
+        pass.repeat = false;
+        if (!await (compact ?? compactSource)?.(appSessionId) && !this.blocksCompactionTurn(appSessionId)) {
+          // The durable wake FIFO source is inserted here in PR 3.
+          const messages = source ?? slotSource;
+          if (messages) count += await messages(appSessionId);
+        }
+      } while (pass.repeat && slotSource);
+    } catch {
+      console.error('[ChatRunRegistry] Slot dispatch failed');
+    } finally {
+      slotPasses.delete(appSessionId);
+    }
+    return count;
+  },
+
+  /** Durable admission guard shared by chat, agent status, the poll and direct detached starts. */
+  blocksCompactionTurn(appSessionId: string): boolean {
+    const operation = contextCompactionsDb.active(appSessionId);
+    return operation ? operation.phase !== 'post_ready' || operation.delivery !== null
+      : contextCompactionsDb.latest(appSessionId)?.code === 'COMPACT_RESTART_UNCERTAIN';
+  },
+
+  /** Shared admission for destructive edits and scheduled interrupts before any side effect. */
+  blocksInterruption(appSessionId: string): boolean {
+    const run = runs.get(appSessionId);
+    return (run?.status === 'running' && !!run.compactionId)
+      || contextCompactionsDb.active(appSessionId) !== null
+      || contextCompactionsDb.latest(appSessionId)?.code === 'COMPACT_RESTART_UNCERTAIN';
+  },
+
   /** Installs the check that keeps a completed run registered while its session still has background work. */
   setRetentionGuard(guard: (appSessionId: string) => boolean): void {
     retainCompletedRun = guard;
@@ -319,13 +385,25 @@ export const chatRunRegistry = {
      */
     connection: RealtimeClientConnection | null;
     userId: string | number | null;
+    compactionId?: string;
+    fromSlotSource?: boolean;
+    mutatesContext?: boolean;
   }): ChatRun | null {
     const existing = runs.get(input.appSessionId);
-    if (existing && existing.status === 'running') {
+    if (existing?.status === 'running'
+      || (!input.compactionId && (
+        this.blocksCompactionTurn(input.appSessionId)
+        || (input.mutatesContext && this.blocksInterruption(input.appSessionId))
+        || (!input.fromSlotSource && hasWaitingMessages?.(input.appSessionId))
+      ))
+      || (input.providerSessionId && [...runs.values()].some((run) => run.status === 'running'
+        && run.provider === input.provider && run.providerSessionId === input.providerSessionId))) {
       return null;
     }
 
     const run: ChatRun = {
+      id: randomUUID(),
+      compactionId: input.compactionId,
       appSessionId: input.appSessionId,
       provider: input.provider,
       providerSessionId: input.providerSessionId,
@@ -339,6 +417,8 @@ export const chatRunRegistry = {
 
     run.writer = new ChatSessionWriter({
       connection: input.connection,
+      runId: run.id,
+      isCurrentRun: () => runs.get(run.appSessionId) === run && run.status === 'running',
       userId: input.userId,
       provider: input.provider,
       providerSessionId: input.providerSessionId,
@@ -383,7 +463,7 @@ export const chatRunRegistry = {
   },
 
   isProcessing(appSessionId: string): boolean {
-    return runs.get(appSessionId)?.status === 'running';
+    return runs.get(appSessionId)?.status === 'running' || this.blocksCompactionTurn(appSessionId);
   },
 
   listRunningRuns(): Array<{

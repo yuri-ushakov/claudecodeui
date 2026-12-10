@@ -6,6 +6,7 @@ import { providerCapabilitiesService } from '@/modules/providers/services/provid
 import { providerCliService } from '@/modules/providers/services/provider-cli.service.js';
 import { providerMcpService } from '@/modules/providers/services/mcp.service.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
+import { contextCompactionService } from '@/modules/providers/services/context-compaction.service.js';
 import { providerTokenUsageService } from '@/modules/providers/services/provider-token-usage.service.js';
 import { providerSkillsService } from '@/modules/providers/services/skills.service.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
@@ -1029,11 +1030,26 @@ router.get(
   }),
 );
 
+router.post(
+  '/sessions/:sessionId/compact',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    const requestId = req.body?.requestId;
+    if (typeof requestId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(requestId)) {
+      throw new AppError('A valid requestId is required.', { code: 'INVALID_COMPACTION_REQUEST_ID', statusCode: 400 });
+    }
+    if (Object.keys(req.body).length !== 1) {
+      throw new AppError('This compact endpoint accepts only requestId.', { code: 'INVALID_COMPACTION_REQUEST', statusCode: 400 });
+    }
+    res.status(202).json(createApiSuccessResponse(await contextCompactionService.request(sessionId, { requestId })));
+  }),
+);
+
 router.get(
   '/sessions/:sessionId/token-usage',
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = parseSessionId(req.params.sessionId);
-    const result = await providerTokenUsageService.getSessionTokenUsage(sessionId);
+    const result = await providerTokenUsageService.getSessionTokenUsage(sessionId, true);
     res.json(createApiSuccessResponse(result));
   }),
 );
@@ -1065,7 +1081,8 @@ router.get(
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = parseSessionId(req.params.sessionId);
     const result = sessionsService.getSessionDetailsById(sessionId);
-    res.json(createApiSuccessResponse(result));
+    const compaction = await contextCompactionService.metadata(result.sessionId);
+    res.json(createApiSuccessResponse({ ...result, compaction }));
   }),
 );
 

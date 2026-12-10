@@ -13,6 +13,7 @@ import { AppError, findApplicationRoot, getModuleDirectory, IS_PLATFORM, termina
 import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
+    contextCompactionService,
     providerRuntimeService,
     reapOrphanedOpenCodeServers,
 } from '@/modules/providers/index.js';
@@ -368,6 +369,7 @@ async function startServer() {
     try {
         // Initialize authentication database
         await initializeDatabase();
+        await contextCompactionService.recover();
 
         // Configure Web Push (VAPID keys)
         configureWebPush();
@@ -430,6 +432,8 @@ async function startServer() {
         closeScheduledMessageDispatcher();
         // Clean up plugin processes on shutdown
         const shutdownRuntimeServices = async () => {
+            closeScheduledMessageDispatcher();
+            await contextCompactionService.shutdown();
             try {
                 await browserUseService.stopAllSessions();
             } catch (err) {

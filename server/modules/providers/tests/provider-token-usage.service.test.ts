@@ -372,3 +372,32 @@ test('Codex token usage falls back to the whole file when the tail has no token_
     await rm(tempDirectory, { recursive: true, force: true });
   }
 });
+
+test('Codex occupancy uses last total after compact and keeps aggregate billing separate', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'codex-compact-usage-'));
+  const file = path.join(dir, 'rollout.jsonl');
+  const started = Date.parse('2026-12-10T06:00:00Z');
+  try {
+    await writeFile(file, JSON.stringify({
+      timestamp: '2026-12-10T06:00:01Z',
+      type: 'event_msg',
+      payload: { type: 'token_count', info: {
+        total_token_usage: { input_tokens: 800_000, output_tokens: 121, total_tokens: 800_121 },
+        last_token_usage: { input_tokens: 0, output_tokens: 0, total_tokens: 35009 },
+        model_context_window: 272_000,
+      } },
+    }));
+    const row = createSessionRow({ provider: 'codex', jsonl_path: file });
+    const service = createProviderTokenUsageService({ getSessionById: () => row, getContextEpoch: () => 3 });
+    const usage = await service.getSessionTokenUsage(row.session_id, true);
+    assert.equal(usage.used, 800_121);
+    assert.deepEqual(usage.contextUsage, {
+      state: 'known', used: 35009, window: 272_000, providerSessionId: row.provider_session_id,
+      contextEpoch: 3, source: 'codex.rollout', sampledAt: '2026-12-10T06:00:01Z',
+    });
+    assert.deepEqual(await service.readCurrentCodexContextUsage(row.session_id, row.provider_session_id!, started), usage.contextUsage);
+    assert.equal(await service.readCurrentCodexContextUsage(row.session_id, row.provider_session_id!, started + 2000), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

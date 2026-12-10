@@ -529,6 +529,9 @@ export type ClearedContextSegment = {
  * The token counts and duration only come with a boundary.
  */
 export type CompactionInfo = {
+  id?: string;
+  source?: string;
+  postHookStatus?: string;
   phase: 'running' | 'done' | 'failed';
   /** Whether the user asked for it or the context window did. */
   trigger?: 'manual' | 'auto';
@@ -621,6 +624,7 @@ export type NormalizedMessage = {
   status?: string;
   summary?: string;
   tokenBudget?: unknown;
+  contextUsage?: ContextUsageSample;
   /**
    * Timeline of everything a subagent did, attached to the `tool_use` that
    * spawned it. Present for Claude `Agent`/`Task` calls and Codex
@@ -848,6 +852,9 @@ export type SubagentInfo = {
  * independent from the transport that ultimately delivers normalized events.
  */
 export type ProviderRuntimeWriter = {
+  /** Identifies the registry lease that owns the current provider invocation. */
+  runId?: string;
+  isCurrentRun?(): boolean;
   send(data: unknown): void;
   setSessionId?(sessionId: string): void;
   userId?: string | number | null;
@@ -881,6 +888,10 @@ export type ProviderRuntimeContext = {
   getProviderModels(): Promise<ProviderModelsDefinition>;
   normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[];
   isProviderInstalled(): Promise<boolean>;
+  /** Supplies a bounded native transcript sample for a runtime whose stream reports billing. */
+  readContextUsage?(sessionId: string, nativeId: string, turnStartedAt: number): Promise<ContextUsageSample | null>;
+  /** Evaluates a completed foreground sample against the policy under its original lease. */
+  considerAutoCompaction?(sessionId: string, runId: string, model: string | null, usage: ContextUsageSample): Promise<void>;
   /**
    * Builds the SDK query for a run. Production leaves this unset and the
    * runtime uses the SDK's own; tests supply a scripted stream so the hold
@@ -940,6 +951,7 @@ export type FetchHistoryResult = {
   offset: number;
   limit: number | null;
   tokenUsage?: unknown;
+  contextUsage?: ContextUsageSample;
 };
 
 // ---------------------------
@@ -1898,3 +1910,98 @@ export type CliApplication = {
 export type SandboxCommandService = {
   execute(argumentsList: string[]): Promise<number>;
 };
+
+//----------------- CONTEXT COMPACTION ------------
+
+/** Context occupancy of one provider request. Missing usage and capacity are represented independently. */
+export type ContextUsageSample = {
+  state: 'known' | 'stale' | 'unknown';
+  used: number | null;
+  window: number | null;
+  source: string;
+  sampledAt: string | null;
+  providerSessionId: string | null;
+  contextEpoch: number;
+  reason?: string;
+  lastKnownAt?: string;
+};
+
+/** An idempotent compact request in the stable app session namespace. */
+export type CompactionRequest = { requestId: string };
+
+/** Durable stages. Only a verified boundary advances the context epoch. */
+export type CompactionPhase =
+  | 'requested' | 'pre_done' | 'executing' | 'compact_confirmed'
+  | 'post_pending' | 'post_ready' | 'completed' | 'failed' | 'cancelled' | 'uncertain';
+
+/** Append position and file identity required for native receipt verification. */
+export type CompactionCursor = { dev: number; ino: number; offset: number };
+
+/** A unique native boundary in a pinned conversation and transcript. */
+export type CompactionBoundary = { key: string; cursor: CompactionCursor };
+
+/** Provider runtime parameters retained across the managed compact invocation. */
+export type CompactionTarget = {
+  nativeId: string;
+  cwd: string;
+  transcriptPath: string;
+  model: string | null;
+  effort: string | null;
+  permissionMode: string | null;
+};
+
+/** Result of a compact subprocess. A successful exit alone carries no boundary. */
+export type CompactionExecution = {
+  streamConfirmed: boolean;
+  code: 'COMPACT_TIMEOUT' | 'COMPACT_CANCELLED' | 'COMPACT_UNCERTAIN' | 'COMPACT_CLI_UNVERIFIED' | null;
+};
+
+/** Provider operations available to the core for a verified CLI profile. */
+export type ContextCompactionAdapter = {
+  mode: 'in-place';
+  transcriptPath(nativeId: string): string;
+  cursor(file: string): Promise<CompactionCursor | null>;
+  probe(): Promise<string | null>;
+  verifiedWindow(version: string, model: string | null): number | null;
+  recoverPost(operation: ContextCompaction): Promise<void>;
+  run(target: CompactionTarget, signal: AbortSignal): Promise<CompactionExecution>;
+  boundary(target: CompactionTarget, cursor: CompactionCursor, limit?: number): Promise<CompactionBoundary | null>;
+  supportsPost(root: string): Promise<boolean>;
+};
+
+/** Journal snapshot used by the core, repository and native history/receipt readers. */
+export type ContextCompaction = {
+  id: string;
+  appSessionId: string;
+  provider: LLMProvider;
+  target: CompactionTarget;
+  epoch: number;
+  trigger: 'manual' | 'auto';
+  sourceTurn: string | null;
+  nonce: string;
+  nativeCursor: CompactionCursor | null;
+  boundary: CompactionBoundary | null;
+  phase: CompactionPhase;
+  sequence: number;
+  code: string | null;
+  hasHooks: boolean;
+  streamConfirmed: boolean;
+  postAttempts: number;
+  postPayload: string | null;
+  delivery: { runId: string; cursor: CompactionCursor; path: string; pid?: number } | null;
+  retryAt: number;
+  rearmed: boolean;
+  updatedAt: number;
+};
+
+/** Session-scoped availability and post delivery status used by the provider API. */
+export type SessionCompactionMetadata = {
+  optedIn: boolean;
+  available: boolean;
+  reason: string | null;
+  mode: 'in-place' | 'unavailable';
+  acceptsArguments: false;
+  autoThreshold: number | null;
+  operation: { id: string; phase: CompactionPhase; code: string | null; postStatus: string } | null;
+};
+// ---------------------------

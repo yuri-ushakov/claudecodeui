@@ -2,7 +2,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 
 import { sessionsDb } from '@/modules/database/index.js';
-import { getAntigravityTranscriptPath } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
+import { getAntigravityTranscriptPath } from '@/modules/providers/list/antigravity/antigravity-compaction.provider.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 
 /**

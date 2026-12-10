@@ -16,7 +16,10 @@ import type {
   IProviderSkills,
 } from '@/shared/interfaces.js';
 
+import { antigravityCompaction } from './antigravity-compaction.provider.js';
+
 export class AntigravityProvider extends AbstractProvider {
+  readonly compaction = antigravityCompaction;
   readonly runtime: IProviderRuntime = antigravityRuntime;
   readonly models: IProviderModels = new AntigravityProviderModels();
   readonly mcp: IProviderMcp = new AntigravityMcpProvider();

@@ -47,6 +47,7 @@ import {
 } from '@/modules/notifications/index.js';
 import { sessionHistoryCache } from '@/modules/providers/services/session-history-cache.service.js';
 import {
+  contextUsageSample,
   getReportedClaudeContextWindow,
   rememberClaudeContextWindow
 } from '@/modules/providers/services/provider-token-usage.service.js';
@@ -1959,7 +1960,15 @@ export async function queryClaudeSDK(
           assistantBudgetSent = true;
         }
         lastSentTokenBudget = tokenBudgetData;
-        ws.send(createNormalizedMessage({ kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData, sessionId: capturedSessionId || sessionId || null, provider: 'claude' }));
+        ws.send(createNormalizedMessage({
+          kind: 'status', text: 'token_budget', tokenBudget: tokenBudgetData,
+          contextUsage: contextUsageSample({
+            used: assistantBudgetSent ? tokenBudgetData.used || null : null,
+            window: reportedContextWindow ?? null, source: 'claude.sdk', sampledAt: new Date().toISOString(),
+            providerSessionId: capturedSessionId || providerSessionId || null, contextEpoch: 0,
+          }),
+          sessionId: capturedSessionId || sessionId || null, provider: 'claude',
+        }));
       }
 
       if (startsBackgroundWork(message)) {

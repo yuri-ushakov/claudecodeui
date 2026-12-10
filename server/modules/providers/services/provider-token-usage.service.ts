@@ -5,13 +5,11 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
-import {
-  getAntigravityContextWindow,
-  getAntigravityTranscriptPath,
-} from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
-import { sessionsDb } from '@/modules/database/index.js';
-import type { AnyRecord } from '@/shared/types.js';
+import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
+import type { AnyRecord, ContextUsageSample } from '@/shared/index.js';
 import { AppError, getOpenCodeDatabasePath } from '@/shared/utils.js';
+
+import { antigravityCompaction, getAntigravityTranscriptPath, isAntigravityCompactBoundary } from '../list/antigravity/antigravity-compaction.provider.js';
 
 type SessionRow = NonNullable<ReturnType<typeof sessionsDb.getSessionById>>;
 
@@ -34,6 +32,9 @@ type ProviderTokenUsageServiceDependencies = {
   isProviderSessionSuperseded: (providerSessionId: string, provider: string) => boolean;
   /** Whether the session has earlier parts its context was cleared off. */
   hasClearedContext: (sessionId: string) => boolean;
+  probeAntigravityVersion: () => Promise<string | null>;
+  getContextEpoch: (sessionId: string) => number;
+  getAntigravityCompaction: (sessionId: string, nativeId: string) => boolean;
 };
 
 type TokenUsageResult = {
@@ -50,6 +51,7 @@ type TokenUsageResult = {
   };
   unsupported?: boolean;
   message?: string;
+  contextUsage?: ContextUsageSample;
 };
 
 type OpenCodeTokenRow = {
@@ -69,7 +71,7 @@ type OpenCodeTokenRow = {
 const TOKEN_USAGE_TAIL_BYTES = 4 * 1024 * 1024;
 
 const defaultDependencies: ProviderTokenUsageServiceDependencies = {
-  getSessionById: (sessionId) => sessionsDb.getSessionById(sessionId),
+  getSessionById: (sessionId) => sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId),
   getHomeDirectory: () => os.homedir(),
   getOpenCodeDatabasePath,
   fileExists: (filePath) => fsSync.existsSync(filePath),
@@ -103,6 +105,13 @@ const defaultDependencies: ProviderTokenUsageServiceDependencies = {
   isProviderSessionSuperseded: (providerSessionId, provider) =>
     sessionsDb.isProviderSessionSuperseded(providerSessionId, provider),
   hasClearedContext: (sessionId) => sessionsDb.getClearedContextSegments(sessionId).length > 0,
+  probeAntigravityVersion: () => antigravityCompaction.probe(),
+  getContextEpoch: (sessionId) => contextCompactionsDb.epoch(sessionId),
+  getAntigravityCompaction: (sessionId, nativeId) => {
+    const operation = contextCompactionsDb.latest(sessionId);
+    return operation?.target.nativeId === nativeId
+      && (operation.phase === 'uncertain' || operation.boundary !== null);
+  },
 };
 
 /**
@@ -189,7 +198,9 @@ async function findCodexSessionFile(
 }
 
 /** Newest `token_count` snapshot in the given JSONL text, or null when it has none. */
-function findCodexTokenUsage(fileContent: string): TokenUsageResult | null {
+function findCodexTokenUsage(
+  fileContent: string, position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'>,
+): TokenUsageResult | null {
   const lines = fileContent.trim().split('\n');
 
   for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -217,6 +228,7 @@ function findCodexTokenUsage(fileContent: string): TokenUsageResult | null {
         inputTokens,
         outputTokens,
         breakdown: { input: inputTokens, output: outputTokens },
+        ...(position ? { contextUsage: codexContextUsage(tokenInfo, position, entry.timestamp ?? null) } : {}),
       };
     } catch {
       // A provider may be writing the last JSONL line while this read happens.
@@ -256,7 +268,9 @@ export function summarizeClaudeTokenUsage(
   entries: AnyRecord[],
   configuredContextWindow: string | undefined = process.env.CONTEXT_WINDOW,
   reportedContextWindow?: number,
+  position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'>,
 ): TokenUsageResult {
+  let sampledAt: string | null = null;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -300,6 +314,7 @@ export function summarizeClaudeTokenUsage(
     cacheCreationTokens = rowCacheCreationTokens;
     inputTokens = rowInputTokens;
     outputTokens = rowOutputTokens;
+    sampledAt = entry.timestamp ?? null;
     break;
   }
 
@@ -319,6 +334,10 @@ export function summarizeClaudeTokenUsage(
     cacheCreationTokens,
     cacheTokens,
     breakdown: { input: inputTokens, output: outputTokens },
+    ...(position ? { contextUsage: contextUsageSample({
+      ...position, used: inputTokens + outputTokens || null, window: reportedContextWindow ?? null,
+      source: 'claude.transcript', sampledAt,
+    }) } : {}),
   };
 }
 
@@ -410,11 +429,25 @@ export function createProviderTokenUsageService(
   const dependencies = { ...defaultDependencies, ...dependencyOverrides };
 
   return {
+    /** Codex turn completion can only adopt a recent snapshot from its current indexed rollout. */
+    async readCurrentCodexContextUsage(sessionId: string, nativeId: string, startedAt: number): Promise<ContextUsageSample | null> {
+      const session = dependencies.getSessionById(sessionId);
+      if (!session?.jsonl_path || session.provider_session_id !== nativeId || session.provider !== 'codex') return null;
+      const tail = await dependencies.readTextFileTail(session.jsonl_path, 256 * 1024).catch(() => null);
+      if (!tail) return null;
+      const sample = findCodexTokenUsage(tail.content, {
+        providerSessionId: nativeId, contextEpoch: dependencies.getContextEpoch(session.session_id),
+      })?.contextUsage;
+      return sample?.sampledAt && Date.parse(sample.sampledAt) >= startedAt ? sample : null;
+    },
+
     /**
      * Resolves all provider-specific storage details from one app-facing
      * session id, then returns the latest usage snapshot for that provider.
      */
-    async getSessionTokenUsage(sessionId: string): Promise<TokenUsageResult> {
+    async getSessionTokenUsage(sessionId: string, includeContextUsage = false): Promise<
+      Omit<Partial<TokenUsageResult>, 'used'> & { used: number | null; contextUsage?: ContextUsageSample }
+    > {
       const session = dependencies.getSessionById(sessionId);
       if (!session) {
         throw new AppError(`Session "${sessionId}" was not found.`, {
@@ -422,6 +455,15 @@ export function createProviderTokenUsageService(
           statusCode: 404,
         });
       }
+
+      sessionId = session.session_id;
+      const position = {
+        providerSessionId: session.provider_session_id,
+        contextEpoch: includeContextUsage ? dependencies.getContextEpoch(sessionId) : 0,
+      };
+      const withUnknown = (legacy: TokenUsageResult, source: string) => includeContextUsage ? {
+        ...legacy, contextUsage: contextUsageSample({ ...position, used: null, window: null, sampledAt: null, source }),
+      } : legacy;
 
       // The fallback covers rows whose provider id was never recorded, and for
       // a session discovered from disk the app id *is* its provider id. That
@@ -438,18 +480,18 @@ export function createProviderTokenUsageService(
           || dependencies.hasClearedContext(sessionId)
         )
       ) {
-        return {
+        return withUnknown({
           used: 0,
           inputTokens: 0,
           outputTokens: 0,
           breakdown: { input: 0, output: 0 },
-        };
+        }, session.provider);
       }
 
       const providerSessionId = session.provider_session_id || sessionId;
 
       if (session.provider === 'cursor') {
-        return {
+        return withUnknown({
           used: 0,
           total: 0,
           inputTokens: 0,
@@ -457,57 +499,20 @@ export function createProviderTokenUsageService(
           breakdown: { input: 0, output: 0 },
           unsupported: true,
           message: 'Token usage tracking not available for Cursor sessions',
-        };
+        }, 'cursor');
       }
 
       if (session.provider === 'antigravity') {
-        const transcriptPath = session.jsonl_path && dependencies.fileExists(session.jsonl_path)
-          ? session.jsonl_path
-          : getAntigravityTranscriptPath(providerSessionId);
-        if (!dependencies.fileExists(transcriptPath)) {
-          return {
-            used: 0,
-            total: getAntigravityContextWindow(session.model),
-            inputTokens: 0,
-            outputTokens: 0,
-            breakdown: { input: 0, output: 0 },
-          };
-        }
-        const tail = await dependencies.readTextFileTail(transcriptPath, TOKEN_USAGE_TAIL_BYTES);
-        const lines = tail.content.split('\n');
-        for (let i = lines.length - 1; i >= 0; i -= 1) {
-          const line = lines[i].trim();
-          if (!line) continue;
-          try {
-            const entry = JSON.parse(line) as AnyRecord;
-            if (entry.type !== 'PLANNER_RESPONSE') continue;
-            const inputTokens = readUsageNumber(entry.input_tokens);
-            const cacheReadTokens = readUsageNumber(entry.cache_read_tokens);
-            const outputTokens = readUsageNumber(entry.output_tokens);
-            if (inputTokens > 0 || cacheReadTokens > 0 || outputTokens > 0) {
-              return {
-                used: inputTokens + cacheReadTokens + outputTokens,
-                total: getAntigravityContextWindow(typeof entry.model === 'string' ? entry.model : session.model),
-                inputTokens,
-                outputTokens,
-                cacheReadTokens,
-                breakdown: {
-                  input: inputTokens + cacheReadTokens,
-                  output: outputTokens,
-                },
-              };
-            }
-          } catch {
-            // skip malformed lines
-          }
-        }
-        return {
-          used: 0,
-          total: getAntigravityContextWindow(session.model),
-          inputTokens: 0,
-          outputTokens: 0,
-          breakdown: { input: 0, output: 0 },
-        };
+        const transcriptPath = session.jsonl_path ?? getAntigravityTranscriptPath(providerSessionId);
+        const version = await dependencies.probeAntigravityVersion();
+        const tail = dependencies.fileExists(transcriptPath)
+          ? await dependencies.readTextFileTail(transcriptPath, 256 * 1024).catch(() => null)
+          : null;
+        const sample = readAntigravityContextUsage(tail?.content ?? '', {
+          version, providerSessionId, model: session.model, contextEpoch: dependencies.getContextEpoch(sessionId),
+          hasCompaction: dependencies.getAntigravityCompaction(sessionId, providerSessionId),
+        });
+        return { ...sample, contextUsage: sample, ...antigravityLegacyBudget(sample, session.model) };
       }
 
       if (session.provider === 'opencode') {
@@ -519,7 +524,7 @@ export function createProviderTokenUsageService(
           });
         }
 
-        return readOpenCodeTokenUsage(databasePath, providerSessionId);
+        return withUnknown(readOpenCodeTokenUsage(databasePath, providerSessionId), 'opencode.cumulative');
       }
 
       if (session.provider === 'codex') {
@@ -540,15 +545,16 @@ export function createProviderTokenUsageService(
         }
 
         const tail = await dependencies.readTextFileTail(sessionFilePath, TOKEN_USAGE_TAIL_BYTES);
-        const tailUsage = findCodexTokenUsage(tail.content);
+        const identity = includeContextUsage ? { ...position, providerSessionId } : undefined;
+        const tailUsage = findCodexTokenUsage(tail.content, identity);
         if (tailUsage || tail.isComplete) {
-          return tailUsage ?? emptyCodexTokenUsage();
+          return tailUsage ?? withUnknown(emptyCodexTokenUsage(), 'codex.rollout');
         }
 
         // A tail this large with no token_count row is pathological, but the
         // whole file is still authoritative when it happens.
-        return findCodexTokenUsage(await dependencies.readTextFile(sessionFilePath))
-          ?? emptyCodexTokenUsage();
+        return findCodexTokenUsage(await dependencies.readTextFile(sessionFilePath), identity)
+          ?? withUnknown(emptyCodexTokenUsage(), 'codex.rollout');
       }
 
       let sessionFilePath = session.jsonl_path;
@@ -594,6 +600,7 @@ export function createProviderTokenUsageService(
         entries,
         dependencies.getClaudeContextWindow(),
         dependencies.getReportedClaudeContextWindow(providerSessionId),
+        includeContextUsage ? { ...position, providerSessionId } : undefined,
       );
     },
   };
@@ -603,3 +610,100 @@ export function createProviderTokenUsageService(
  * Used by the provider routes to serve token usage from only an app session id.
  */
 export const providerTokenUsageService = createProviderTokenUsageService();
+
+/** Normalizes available fields without treating absent usage or estimated capacity as measured. */
+export function contextUsageSample(input: Omit<ContextUsageSample, 'state'>): ContextUsageSample {
+  const used = input.used !== null && Number.isSafeInteger(input.used) && input.used >= 0 ? input.used : null;
+  const window = input.window !== null && Number.isSafeInteger(input.window) && input.window > 0 ? input.window : null;
+  const sampledAt = used !== null && input.sampledAt && Number.isFinite(Date.parse(input.sampledAt)) ? input.sampledAt : null;
+  return {
+    ...input, used, window, sampledAt,
+    state: used !== null && window !== null ? 'known' : 'unknown',
+    ...(window === null ? { reason: 'MODEL_WINDOW_UNVERIFIED' } : used === null ? { reason: 'USAGE_UNAVAILABLE' } : {}),
+  };
+}
+
+/** Codex history, live and GET expose last-request usage separately from legacy cumulative totals. */
+export function codexContextUsage(
+  info: AnyRecord | null,
+  position: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'>,
+  sampledAt: string | null,
+): ContextUsageSample {
+  const last = info?.last_token_usage;
+  const used = last?.total_tokens ?? (Number.isSafeInteger(last?.input_tokens) && Number.isSafeInteger(last?.output_tokens)
+    ? last.input_tokens + last.output_tokens : null);
+  return contextUsageSample({
+    ...position, used, window: info?.model_context_window ?? null, source: 'codex.rollout', sampledAt,
+  });
+}
+
+/** Core uses a provider-verified capacity before admitting a threshold crossing. */
+export function compactionThreshold(configured: number, window: number | null): number | null {
+  return window === null ? null : Math.min(configured, Math.floor(0.90 * window));
+}
+
+type AntigravityUsagePosition = {
+  version: string | null;
+  model: string | null;
+  providerSessionId: string | null;
+  contextEpoch: number;
+};
+
+/** Latest completed main request from Antigravity's runtime or native history. */
+export function antigravityContextUsage(
+  usage: AnyRecord | null,
+  position: AntigravityUsagePosition,
+  source: 'agy.stream' | 'agy.transcript',
+  sampledAt: string | null,
+): ContextUsageSample {
+  const counts = [usage?.input_tokens, usage?.cache_read_tokens ?? 0, usage?.output_tokens];
+  const valid = counts.every((value) => Number.isSafeInteger(value) && value >= 0);
+  const sum = valid ? counts.reduce((acc, value) => acc + value, 0) : 0;
+  const used = sum > 0 && Number.isSafeInteger(sum) ? sum : null;
+  const window = position.version ? antigravityCompaction.verifiedWindow(position.version, position.model) : null;
+  return contextUsageSample({
+    used, window, source, sampledAt, providerSessionId: position.providerSessionId, contextEpoch: position.contextEpoch,
+  });
+}
+
+/** Legacy history and live clients still consume a display-only estimated capacity. */
+export function antigravityLegacyBudget(sample: ContextUsageSample, model: string | null) {
+  if (sample.used === null || sample.state === 'stale') return {};
+  return {
+    total: sample.window ?? (model?.startsWith('claude-') ? 200_000 : 1_000_000),
+    estimatedWindow: sample.window === null,
+  };
+}
+
+/** Filters out delegated requests and unfinished planner steps in Antigravity sources. */
+export function isAntigravityMainResponse(entry: AnyRecord): boolean {
+  return !entry.is_subagent && !entry.subagent_id && !entry.is_sidechain
+    && !(Number.isSafeInteger(entry.parent_step_index) && entry.parent_step_index >= 0)
+    && entry.source !== 'SUBAGENT' && entry.source !== 'SYSTEM';
+}
+
+/** History and GET interpret the same transcript position and never backfill across a user turn or compact boundary. */
+export function readAntigravityContextUsage(
+  transcript: string,
+  position: AntigravityUsagePosition & { hasCompaction: boolean },
+): ContextUsageSample {
+  const lines = transcript.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (!lines[i].trim()) continue;
+    let entry: AnyRecord;
+    try {
+      entry = JSON.parse(lines[i]);
+    } catch {
+      break;
+    }
+    if (!entry || isAntigravityCompactBoundary(entry) || entry.type === 'USER_INPUT') break;
+    if (entry.type !== 'PLANNER_RESPONSE' || !isAntigravityMainResponse(entry)) continue;
+    if (entry.status && entry.status !== 'DONE') break;
+    if (position.model && entry.model && position.model !== entry.model) break;
+    return antigravityContextUsage(
+      entry, { ...position, model: entry.model ?? position.model }, 'agy.transcript', entry.created_at ?? null,
+    );
+  }
+  const unknown = antigravityContextUsage(null, position, 'agy.transcript', null);
+  return position.hasCompaction ? { ...unknown, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' } : unknown;
+}

@@ -714,7 +714,7 @@ export const sessionsService = {
     const assertIdle = () => {
       const hasBackgroundWork = (runtime.listBackgroundWork?.() ?? [])
         .some((entry) => entry.sessionId === sessionId);
-      if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork) {
+      if (chatRunRegistry.isProcessing(sessionId) || chatRunRegistry.blocksInterruption(sessionId) || hasBackgroundWork) {
         throw new AppError('Wait for the session to finish, or stop it, before clearing its context.', {
           code: 'SESSION_BUSY',
           statusCode: 409,
@@ -790,7 +790,7 @@ export const sessionsService = {
     const assertIdle = () => {
       const hasBackgroundWork = (oldRuntime.listBackgroundWork?.() ?? [])
         .some((entry) => entry.sessionId === sessionId);
-      if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork) {
+      if (chatRunRegistry.isProcessing(sessionId) || chatRunRegistry.blocksInterruption(sessionId) || hasBackgroundWork) {
         throw new AppError('Wait for the session to finish, or stop it, before switching providers.', {
           code: 'SESSION_BUSY',
           statusCode: 409,
@@ -879,10 +879,12 @@ export const sessionsService = {
       // provider session, and an explicit null usage says so — leaving it out
       // would let the client keep showing the cleared context's numbers.
       let tokenUsage: unknown = null;
+      let contextUsage: FetchHistoryResult['contextUsage'];
       if (session.provider_session_id) {
         const current = await readCurrentContextHistory(session, null, 0);
         messages.push(...current.messages);
         tokenUsage = current.tokenUsage;
+        contextUsage = current.contextUsage;
       }
 
       const { page, hasMore } = sliceTailPage(messages, requestedLimit, Math.max(0, requestedOffset));
@@ -893,6 +895,7 @@ export const sessionsService = {
         offset: requestedOffset,
         limit: requestedLimit,
         tokenUsage,
+        ...(contextUsage ? { contextUsage } : {}),
       };
     }
 
@@ -1023,6 +1026,12 @@ export const sessionsService = {
       throw new AppError(`Session "${sessionId}" was not found.`, {
         code: 'SESSION_NOT_FOUND',
         statusCode: 404,
+      });
+    }
+
+    if (chatRunRegistry.blocksInterruption(sessionId)) {
+      throw new AppError('Wait for compaction to settle before archiving or deleting this session.', {
+        code: 'SESSION_BUSY', statusCode: 409,
       });
     }
 

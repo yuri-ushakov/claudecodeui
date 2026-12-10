@@ -11,10 +11,10 @@ import express from 'express';
 import { Codex } from '@openai/codex-sdk';
 import type { Thread, TurnOptions } from '@openai/codex-sdk';
 
-import { closeConnection, initializeDatabase, sessionsDb, userDb } from '@/modules/database/index.js';
+import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb, userDb } from '@/modules/database/index.js';
 import { providerModelsService, providerRuntimeService } from '@/modules/providers/index.js';
 import { chatRunRegistry, connectedClients } from '@/modules/websocket/index.js';
-import type { NormalizedMessage } from '@/shared/index.js';
+import type { ContextCompaction, NormalizedMessage } from '@/shared/index.js';
 import { createNormalizedMessage } from '@/shared/index.js';
 
 import { createAgentRouter } from '../agent.routes.js';
@@ -464,6 +464,29 @@ test('a finished API run is archived by either id with the API key, and an unkno
       const unknown = await fetch(`${baseUrl}/api/agent/sessions/nope/archive`, { method: 'POST' });
       assert.equal(unknown.status, 404);
       assert.deepEqual(await unknown.json(), { success: false, error: 'Session "nope" was not found' });
+    });
+  });
+});
+
+test('legacy wake sees processing and HTTP 409 from the durable compact guard without an SSE lease', async () => {
+  await withIsolatedDatabase(async () => {
+    sessionsDb.createAppSession('compact-app', 'antigravity', '/home/test/project');
+    sessionsDb.assignProviderSessionId('compact-app', 'compact-native');
+    const operation = contextCompactionsDb.accept({
+      id: 'operation', appSessionId: 'compact-app', phase: 'executing', epoch: 0,
+      sourceTurn: null, sequence: 0, boundary: null, delivery: null,
+    } as ContextCompaction)!;
+    const dependencies = createDependencies(async () => { assert.fail('a provider should never start'); });
+    await withAgentServer(dependencies, async (baseUrl) => {
+      for (const phase of ['executing', 'post_pending'] as const) {
+        if (phase === 'post_pending') assert.ok(contextCompactionsDb.update(operation, { phase }));
+        const status = await fetch(`${baseUrl}/api/agent/sessions/compact-app`);
+        assert.equal(status.status, 200);
+        assert.equal((await status.json() as { processing: boolean }).processing, true);
+        const attempt = await post(baseUrl, { sessionId: 'compact-app', projectPath: '/home/test/project', message: 'legacy wake', stream: true });
+        assert.equal(attempt.status, 409);
+        assert.equal(chatRunRegistry.getRun('compact-app'), undefined);
+      }
     });
   });
 });

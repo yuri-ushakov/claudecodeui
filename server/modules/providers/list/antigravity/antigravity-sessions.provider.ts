@@ -1,9 +1,8 @@
 import fsSync from 'node:fs';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 
-import { sessionsDb } from '@/modules/database/index.js';
+import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
+import { appendFilesInputTag, parseFilesInputTag } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import type {
   AnyRecord,
@@ -14,25 +13,14 @@ import type {
 import {
   createNormalizedMessage,
   generateMessageId,
-  sanitizeLeafDirectoryName,
   sliceTailPage,
 } from '@/shared/utils.js';
 
-const PROVIDER = 'antigravity' as const;
+import { antigravityLegacyBudget, readAntigravityContextUsage } from '../../services/provider-token-usage.service.js';
 
-export function getAntigravityTranscriptPath(conversationId: string): string {
-  const safeId = sanitizeLeafDirectoryName(conversationId, 'antigravity conversation id');
-  return path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity-cli',
-    'brain',
-    safeId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl',
-  );
-}
+import { antigravityCompaction, getAntigravityTranscriptPath, isAntigravityCompactBoundary } from './antigravity-compaction.provider.js';
+
+const PROVIDER = 'antigravity' as const;
 
 /** Strips Antigravity's `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` wrappers from stored user prompts. */
 export function unwrapAntigravityUserPrompt(raw: string): string {
@@ -41,18 +29,11 @@ export function unwrapAntigravityUserPrompt(raw: string): string {
   const openIdx = raw.indexOf(openTag);
   if (openIdx >= 0) {
     const after = raw.slice(openIdx + openTag.length);
-    const closeIdx = after.indexOf(closeTag);
+    const closeIdx = after.lastIndexOf(closeTag);
     const inner = closeIdx >= 0 ? after.slice(0, closeIdx) : after;
     return inner.trim();
   }
   return raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '').trim();
-}
-
-export function getAntigravityContextWindow(model?: string | null): number {
-  if (typeof model === 'string' && model.startsWith('claude-')) {
-    return 200_000;
-  }
-  return 1_000_000;
 }
 
 function readNum(value: unknown): number {
@@ -298,14 +279,12 @@ export class AntigravitySessionsProvider implements IProviderSessions {
 
     const rawText = await fsp.readFile(transcriptPath, 'utf8');
     const messages: NormalizedMessage[] = [];
-    let lastUsage: {
-      used: number;
-      total: number;
-      inputTokens: number;
-      outputTokens: number;
-      cacheReadTokens: number;
-      breakdown: { input: number; output: number };
-    } | null = null;
+    const operations = contextCompactionsDb.confirmed(sessionId).filter((operation) =>
+      operation.target.nativeId === providerSessionId && operation.target.transcriptPath === transcriptPath);
+    const contextUsage = readAntigravityContextUsage(rawText, {
+      providerSessionId, model: row?.model ?? null, version: await antigravityCompaction.probe(),
+      contextEpoch: contextCompactionsDb.epoch(sessionId), hasCompaction: operations.length > 0,
+    });
 
     // Track pending tool_use messages so following GENERIC tool outputs can attach to them.
     const pendingToolQueue: NormalizedMessage[] = [];
@@ -327,8 +306,12 @@ export class AntigravitySessionsProvider implements IProviderSessions {
       const entryType = typeof entry.type === 'string' ? entry.type : '';
 
       if (entryType === 'USER_INPUT') {
-        const content = unwrapAntigravityUserPrompt(typeof entry.content === 'string' ? entry.content : '');
-        if (content) {
+        const prompt = unwrapAntigravityUserPrompt(typeof entry.content === 'string' ? entry.content : '');
+        const parsed = parseFilesInputTag(prompt);
+        const attachments = parsed.attachments.length
+          && appendFilesInputTag(parsed.text, parsed.attachments).trim() === prompt ? parsed.attachments : [];
+        const content = attachments.length ? parsed.text : prompt;
+        if (content || attachments.length) {
           messages.push(
             createNormalizedMessage({
               id: `agy-hist-${stepIndex}-user`,
@@ -338,31 +321,26 @@ export class AntigravitySessionsProvider implements IProviderSessions {
               kind: 'text',
               role: 'user',
               content,
+              ...(attachments.length ? { files: attachments } : {}),
             }),
           );
         }
         continue;
       }
 
+      if (isAntigravityCompactBoundary(entry)) {
+        const operation = operations.find((candidate) => candidate.boundary?.key === String(stepIndex));
+        if (operation) {
+          messages.push(createNormalizedMessage({
+            id: operation.id, sessionId, timestamp, provider: PROVIDER, kind: 'text', role: 'assistant', content: 'Compacted',
+            compact: { id: operation.id, phase: 'done', trigger: operation.trigger, source: 'agy.transcript' },
+          }));
+        }
+        continue;
+      }
+
       if (entryType === 'PLANNER_RESPONSE') {
         const model = typeof entry.model === 'string' ? entry.model : undefined;
-        const inputTokens = readNum(entry.input_tokens);
-        const cacheReadTokens = readNum(entry.cache_read_tokens);
-        const outputTokens = readNum(entry.output_tokens);
-        if (inputTokens > 0 || cacheReadTokens > 0 || outputTokens > 0) {
-          lastUsage = {
-            used: inputTokens + cacheReadTokens + outputTokens,
-            total: getAntigravityContextWindow(model),
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            breakdown: {
-              input: inputTokens + cacheReadTokens,
-              output: outputTokens,
-            },
-          };
-        }
-
         if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
           messages.push(
             createNormalizedMessage({
@@ -434,7 +412,10 @@ export class AntigravitySessionsProvider implements IProviderSessions {
       hasMore: sliced.hasMore,
       offset: requestedOffset,
       limit: requestedLimit,
-      ...(lastUsage ? { tokenUsage: lastUsage } : {}),
+      contextUsage,
+      ...(contextUsage.used !== null ? {
+        tokenUsage: { ...contextUsage, ...antigravityLegacyBudget(contextUsage, row?.model ?? null) },
+      } : {}),
     };
   }
 }

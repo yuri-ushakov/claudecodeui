@@ -27,9 +27,12 @@ import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter } from '@
 // Claude side-question provider already uses), so imported directly.
 import type { SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from '@/shared/types.js';
 
+import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
+
+import { codexContextUsage } from '../../services/provider-token-usage.service.js';
+
 import { codexAppServer } from './codex-app-server.client.js';
 import { createCodexProcessEnv, resolveCodexCli } from './codex-cli.js';
-import { resolveProjectAdditionalDirectories } from '@/modules/providers/shared/project-additional-dirs.js';
 
 type ActiveCodexSession = {
   thread: Thread;
@@ -377,6 +380,7 @@ async function queryCodex(
     const turnInput = normalizedImages.length > 0
       ? buildCodexInputItems(promptWithImageFallback, normalizedImages, workingDirectory)
       : promptWithFiles;
+    const turnStartedAt = Date.now();
     const streamedTurn = await thread.runStreamed(turnInput, {
       signal: abortController.signal
     });
@@ -452,7 +456,15 @@ async function queryCodex(
       if (event.type === 'turn.completed') {
         const tokenBudget = extractCodexTokenBudget(event);
         if (tokenBudget) {
-          sendMessage(ws, createNormalizedMessage({ kind: 'status', text: 'token_budget', tokenBudget, sessionId: capturedSessionId || sessionId || null, provider: 'codex' }));
+          const sample = sessionId && capturedSessionId
+            ? await context.readContextUsage?.(sessionId, capturedSessionId, turnStartedAt) : null;
+          sendMessage(ws, createNormalizedMessage({
+            kind: 'status', text: 'token_budget', tokenBudget,
+            contextUsage: sample ?? codexContextUsage(null, {
+              providerSessionId: capturedSessionId || providerSessionId || null, contextEpoch: 0,
+            }, null),
+            sessionId: capturedSessionId || sessionId || null, provider: 'codex',
+          }));
         }
       }
     }

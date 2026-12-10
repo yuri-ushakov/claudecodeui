@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+
+import type { ContextCompaction } from '@/shared/index.js';
+
+import { readProjectCompactionPolicy, runProjectCompactionHook } from '../services/project-compaction-policy.service.js';
+
+async function project(
+  check: (root: string, dirs: { scratch: string; config: string }) => Promise<void>,
+): Promise<void> {
+  const scratch = await mkdtemp('/tmp/cloudcli-compaction-policy-');
+  const root = path.join(scratch, 'project');
+  const config = path.join(root, '.cloudcli/compaction.json');
+  const old = process.env.CLOUDCLI_COMPACTION_ROOTS;
+  await mkdir(path.dirname(config), { recursive: true });
+  await mkdir(path.join(root, '.claude'));
+  await writeFile(path.join(root, '.claude/settings.json'), '{"autoCompactWindow":300000}');
+  await writeFile(config, '{"version":1,"enabled":true}');
+  try {
+    await check(root, { scratch, config });
+  } finally {
+    if (old === undefined) delete process.env.CLOUDCLI_COMPACTION_ROOTS;
+    else process.env.CLOUDCLI_COMPACTION_ROOTS = old;
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+test('only an explicit canonical project opt-in can authorize policy', async () => {
+  await project(async (root, { scratch, config }) => {
+    delete process.env.CLOUDCLI_COMPACTION_ROOTS;
+    assert.equal((await readProjectCompactionPolicy(root)).reason, 'COMPACT_UNTRUSTED_PROJECT');
+    for (const value of ['{}', '["relative"]', JSON.stringify([scratch])]) {
+      process.env.CLOUDCLI_COMPACTION_ROOTS = value;
+      assert.equal((await readProjectCompactionPolicy(root)).policy, null);
+    }
+    const alias = path.join(scratch, 'alias');
+    await symlink(root, alias);
+    process.env.CLOUDCLI_COMPACTION_ROOTS = JSON.stringify([alias]);
+    assert.deepEqual((await readProjectCompactionPolicy(root)).policy, { root, configured: 300000, hooks: null });
+    for (const invalid of [
+      '{}', '{"version":2,"enabled":true}', '{"version":1,"enabled":false}',
+      '{"version":1,"enabled":true,"hooks":{"preCompact":{"executable":"hook","args":[]}}}',
+    ]) {
+      await writeFile(config, invalid);
+      assert.equal((await readProjectCompactionPolicy(root)).policy, null);
+    }
+    await writeFile(config, '{"version":1,"enabled":true}');
+    for (const value of [99999, 1000001, 100000.5, '300000']) {
+      await writeFile(path.join(root, '.claude/settings.json'), JSON.stringify({ autoCompactWindow: value }));
+      assert.equal((await readProjectCompactionPolicy(root)).policy, null);
+    }
+    await rm(config);
+    await writeFile(path.join(scratch, 'outside.json'), '{"version":1,"enabled":true}');
+    await symlink(path.join(scratch, 'outside.json'), config);
+    assert.equal((await readProjectCompactionPolicy(root)).policy, null);
+  });
+});
+
+test('hooks use a restricted environment, literal arguments and a bounded group timeout', async () => {
+  await project(async (root, { scratch, config }) => {
+    const hook = { executable: './hook', args: ['$(touch should-not-exist)'] };
+    const outside = path.join(scratch, 'outside-hook');
+    await writeFile(outside, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    await symlink(outside, path.join(root, 'hook'));
+    process.env.CLOUDCLI_COMPACTION_ROOTS = JSON.stringify([root]);
+    await writeFile(config, JSON.stringify({ version: 1, enabled: true, hooks: { preCompact: hook, sessionStartCompact: hook } }));
+    assert.equal((await readProjectCompactionPolicy(root)).policy, null);
+    await rm(path.join(root, 'hook'));
+    await writeFile(path.join(root, 'hook'), `#!${process.execPath}
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+fs.writeFileSync('seen.json', JSON.stringify({
+  cwd: process.cwd(), input, arg: process.argv[2], keys: Object.keys(process.env).sort(),
+}));
+if (input.event === 'sessionStartCompact') { console.log('restored context'); process.exit(0); }
+const grandchild = cp.spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)']);
+fs.writeFileSync('child.pid', String(grandchild.pid));
+process.on('SIGTERM', () => fs.writeFileSync('term', 'yes'));
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+    const { policy } = await readProjectCompactionPolicy(root);
+    assert.ok(policy);
+    const operation = { appSessionId: 'app', id: 'compact', nonce: 'nonce', trigger: 'manual',
+      epoch: 0, target: { nativeId: 'native' } } as ContextCompaction;
+    const previous = process.env.COMPACTION_TEST_PRIVATE;
+    process.env.COMPACTION_TEST_PRIVATE = 'fixture';
+    try {
+      const signal = new AbortController().signal;
+      assert.deepEqual(await runProjectCompactionHook(policy, 'sessionStartCompact', operation, signal), {
+        code: null, payload: 'restored context\n',
+      });
+      const seen = JSON.parse(await readFile(path.join(root, 'seen.json'), 'utf8'));
+      assert.equal(seen.input.version, 1);
+      assert.equal(seen.input.compactionId, 'compact');
+      assert.equal(seen.input.providerSessionId, 'native');
+      assert.equal(seen.cwd, root);
+      assert.equal(seen.arg, hook.args[0]);
+      assert.deepEqual(seen.keys.filter((key: string) => !['PATH', 'HOME', 'XDG_RUNTIME_DIR'].includes(key)), [
+        'CLAUDE_PROJECT_DIR', 'CLOUDCLI_APP_SESSION_ID', 'CLOUDCLI_COMPACT_ID', 'CLOUDCLI_COMPACT_TRIGGER',
+      ]);
+      const result = await runProjectCompactionHook(policy, 'preCompact', operation, signal, 400);
+      assert.equal(result.code, 'COMPACT_HOOK_TIMEOUT');
+      assert.equal(await readFile(path.join(root, 'term'), 'utf8'), 'yes');
+      const pid = Number(await readFile(path.join(root, 'child.pid'), 'utf8'));
+      const proc = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => null);
+      assert.ok(proc === null || proc.split(') ')[1]?.startsWith('Z '), 'grandchild was killed with its group');
+    } finally {
+      if (previous === undefined) delete process.env.COMPACTION_TEST_PRIVATE;
+      else process.env.COMPACTION_TEST_PRIVATE = previous;
+    }
+  });
+});

@@ -67,64 +67,26 @@ export const scheduledMessagesDb = {
       .all(userId) as ScheduledMessageRow[];
   },
 
-  /**
-   * Claims the earliest message whose time has passed for each session not in
-   * `skipSessionIds`, marking them in the same transaction that selects them.
-   * A session's later due messages stay pending (cancellable, banner up) until
-   * claimNextDue takes them, so none is recorded as sent before it actually goes.
-   *
-   * Claiming is what makes a missed schedule work: the server can be down at
-   * the moment a message was due, and the next poll after it starts picks the
-   * message up instead of skipping it. Doing it in one transaction is what
-   * stops two overlapping polls from sending the same message twice.
-   */
-  claimDue(now: Date, skipSessionIds: ReadonlySet<string> = new Set()): ScheduledMessageRow[] {
-    const db = getConnection();
-    const nowIso = now.toISOString();
-
-    return db.transaction(() => {
-      const due = db
-        .prepare(
-          `SELECT ${COLUMNS} FROM scheduled_messages
-           WHERE status = 'pending' AND scheduled_for <= ?
-           ORDER BY scheduled_for ASC, created_at ASC, rowid ASC`
-        )
-        .all(nowIso) as ScheduledMessageRow[];
-      const sessions = new Set(skipSessionIds);
-      const claimed = due.filter((row) => {
-        if (sessions.has(row.session_id)) return false;
-        sessions.add(row.session_id);
-        return true;
-      });
-
-      for (const row of claimed) {
-        db.prepare(
-          `UPDATE scheduled_messages SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-        ).run(row.id);
-      }
-
-      return claimed;
-    })();
+  /** Sessions with a due candidate, without consuming it before slot admission. */
+  dueSessionIds(now: Date): string[] {
+    return (getConnection().prepare(
+      "SELECT DISTINCT session_id FROM scheduled_messages WHERE status = 'pending' AND scheduled_for <= ?",
+    ).all(now.toISOString()) as Array<{ session_id: string }>).map(({ session_id }) => session_id);
   },
 
-  /** Claims one session's earliest due message, once its earlier send is done. */
-  claimNextDue(sessionId: string, now: Date): ScheduledMessageRow | null {
-    const db = getConnection();
-    return db.transaction(() => {
-      const row = db
-        .prepare(
-          `SELECT ${COLUMNS} FROM scheduled_messages
-           WHERE session_id = ? AND status = 'pending' AND scheduled_for <= ?
-           ORDER BY scheduled_for ASC, created_at ASC, rowid ASC
-           LIMIT 1`
-        )
-        .get(sessionId, now.toISOString()) as ScheduledMessageRow | undefined;
-      if (!row) return null;
-      db.prepare(
-        `UPDATE scheduled_messages SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-      ).run(row.id);
-      return row;
-    })();
+  /** Earliest candidate on one session. Only the slot owner can mark it sent. */
+  nextDue(sessionId: string, now: Date): ScheduledMessageRow | null {
+    return getConnection().prepare(
+      `SELECT ${COLUMNS} FROM scheduled_messages
+       WHERE session_id = ? AND status = 'pending' AND scheduled_for <= ?
+       ORDER BY scheduled_for, created_at, rowid LIMIT 1`,
+    ).get(sessionId, now.toISOString()) as ScheduledMessageRow | undefined ?? null;
+  },
+
+  markSent(id: string): boolean {
+    return getConnection().prepare(
+      "UPDATE scheduled_messages SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'",
+    ).run(id).changes === 1;
   },
 
   markFailed(id: string, reason: string): void {
@@ -132,7 +94,7 @@ export const scheduledMessagesDb = {
       .prepare(
         `UPDATE scheduled_messages
          SET status = 'failed', failure_reason = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`
+         WHERE id = ? AND status IN ('pending', 'sent')`
       )
       .run(reason.slice(0, 500), id);
   },

@@ -15,6 +15,8 @@ import type {
   SideQuestionSink,
 } from '@/shared/types.js';
 
+import { providerTokenUsageService } from './provider-token-usage.service.js';
+
 type ProviderRuntimeServiceDependencies = {
   listProviders(): IProvider[];
   resolveProvider(provider: string): IProvider;
@@ -60,6 +62,11 @@ export function createProviderRuntimeService(
     resolveResumeModel: (sessionId, requestedModel) =>
       dependencies.resolveResumeModel(provider.id, sessionId, requestedModel),
     getProviderModels: async () => dependencies.getProviderModels(provider.id),
+    readContextUsage: providerTokenUsageService.readCurrentCodexContextUsage,
+    async considerAutoCompaction(sessionId, runId, model, usage) {
+      const { contextCompactionService } = await import('./context-compaction.service.js');
+      await contextCompactionService.considerAuto(sessionId, runId, model, usage);
+    },
     normalizeMessage: (raw, sessionId) => provider.sessions.normalizeMessage(raw, sessionId),
     async isProviderInstalled() {
       try {
