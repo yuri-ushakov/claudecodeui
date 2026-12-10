@@ -415,18 +415,21 @@ export const sessionsDb = {
         return null;
       }
 
+      const now = new Date().toISOString();
+
       if (session.provider === targetProvider) {
         db.prepare(
           `UPDATE sessions
            SET model = COALESCE(?, model),
                effort = COALESCE(?, effort),
                permission_mode = COALESCE(?, permission_mode),
-               updated_at = CURRENT_TIMESTAMP
+               updated_at = ?
            WHERE session_id = ?`
         ).run(
           options.model ?? null,
           options.effort ?? null,
           options.permissionMode ?? null,
+          now,
           sessionId,
         );
         return { previousProvider: session.provider, switched: false };
@@ -450,13 +453,14 @@ export const sessionsDb = {
              model = ?,
              effort = ?,
              permission_mode = ?,
-             updated_at = CURRENT_TIMESTAMP
+             updated_at = ?
          WHERE session_id = ?`
       ).run(
         targetProvider,
         options.model ?? null,
         options.effort ?? null,
         options.permissionMode ?? null,
+        now,
         sessionId,
       );
 

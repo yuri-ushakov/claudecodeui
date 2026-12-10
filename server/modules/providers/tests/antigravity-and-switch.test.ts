@@ -7,7 +7,12 @@ import test from 'node:test';
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { parseAgyModelsOutput } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
 import {
+  buildPermissionArgs,
+  formatDeniedActionsError,
+} from '@/modules/providers/list/antigravity/antigravity-runtime.provider.js';
+import {
   AntigravitySessionsProvider,
+  extractAgyErrorText,
   unwrapAntigravityUserPrompt,
 } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
@@ -224,5 +229,139 @@ test('switchSessionProvider rejects while a run is in progress', { concurrency: 
       (err: unknown) => (err as { code?: string; statusCode?: number }).code === 'SESSION_BUSY'
         && (err as { statusCode?: number }).statusCode === 409,
     );
+  });
+});
+
+test('buildPermissionArgs defaults Antigravity headless runs to --dangerously-skip-permissions', () => {
+  assert.deepEqual(buildPermissionArgs('bypassPermissions'), ['--dangerously-skip-permissions']);
+  assert.deepEqual(buildPermissionArgs('default'), ['--dangerously-skip-permissions']);
+  assert.deepEqual(buildPermissionArgs('auto'), ['--mode', 'auto']);
+  assert.deepEqual(buildPermissionArgs('acceptEdits'), ['--mode', 'accept-edits']);
+  assert.deepEqual(buildPermissionArgs('plan'), ['--mode', 'plan']);
+});
+
+test('formatDeniedActionsError formats denied tool names and stderr hints', () => {
+  const msg = formatDeniedActionsError(
+    [{ action: 'command', display_name: 'Bash' }, { action: 'command', display_name: 'Bash' }],
+    'warning: --mode auto is not available',
+  );
+  assert.match(msg, /Bash/);
+  assert.match(msg, /Bypass Permissions/);
+  assert.match(msg, /AppArmor|--mode auto is not available/);
+});
+
+test('AntigravitySessionsProvider normalizes tool_use/tool_result and extracts structured errors', () => {
+  const provider = new AntigravitySessionsProvider();
+  const [useMsg] = provider.normalizeMessage(
+    {
+      type: 'tool_use',
+      toolId: 'conv-3',
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'echo hi' },
+    },
+    'conv',
+  );
+  assert.equal(useMsg.kind, 'tool_use');
+  assert.equal(useMsg.toolName, 'Bash');
+  assert.equal((useMsg.toolInput as Record<string, unknown>).command, 'echo hi');
+  assert.equal(useMsg.toolResult, undefined);
+
+  const [errResult] = provider.normalizeMessage(
+    {
+      type: 'tool_result',
+      toolId: 'conv-3',
+      state: 'ERROR',
+      error: { type: 'TOOL_ERROR', message: 'permission check failed' },
+    },
+    'conv',
+  );
+  assert.equal(errResult.kind, 'tool_result');
+  assert.equal(errResult.toolId, 'conv-3');
+  assert.equal(errResult.isError, true);
+  assert.equal(errResult.content, 'permission check failed');
+
+  const [canceledResult] = provider.normalizeMessage(
+    {
+      type: 'tool_result',
+      toolId: 'conv-4',
+      state: 'CANCELED',
+    },
+    'conv',
+  );
+  assert.equal(canceledResult.kind, 'tool_result');
+  assert.equal(canceledResult.isError, true);
+  assert.equal(canceledResult.content, 'Step was canceled');
+  assert.equal(extractAgyErrorText({ message: 'boom' }), 'boom');
+});
+
+test('AntigravitySessionsProvider unwraps JSON-encoded transcript tool args and marks CANCELED as error', async () => {
+  await withIsolatedDb(async (dir) => {
+    const transcriptPath = path.join(dir, 'transcript-canceled.jsonl');
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-10T06:44:34Z',
+        content: '<USER_REQUEST>\nПроверка\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-10T06:44:36Z',
+        model: 'gemini-4-neon-high',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"cd /home/yuri/Projects/hq && ls"' } },
+          { name: 'run_command', args: { CommandLine: '"echo 2"' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-10T06:44:42Z',
+        content: 'permission check failed',
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'CANCELED',
+        created_at: '2026-12-10T06:44:43Z',
+        content: 'Step was canceled',
+      }),
+    ];
+    await writeFile(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const provider = new AntigravitySessionsProvider();
+    const history = await provider.fetchHistory('s-canceled', { transcriptPath, limit: null, offset: 0 });
+    assert.equal(history.total, 3);
+    const firstTool = history.messages[1];
+    const secondTool = history.messages[2];
+    assert.equal((firstTool.toolInput as Record<string, unknown>).command, 'cd /home/yuri/Projects/hq && ls');
+    assert.equal(firstTool.toolResult?.isError, true);
+    assert.equal(secondTool.toolResult?.isError, true);
+  });
+});
+
+test('switchSessionProvider defaults antigravity to bypassPermissions, preserves plan, and stores ISO updated_at', { concurrency: false }, async () => {
+  await withIsolatedDb(async () => {
+    const s1 = sessionsService.createAppSession('claude', PROJECT_PATH, 'Main Auto');
+    sessionsDb.setSessionPermissionMode(s1.sessionId, 'auto');
+
+    const switched1 = await sessionsService.switchSessionProvider(s1.sessionId, {
+      provider: 'antigravity',
+      model: 'gemini-4-neon-high',
+    });
+    assert.equal(switched1.permissionMode, 'bypassPermissions');
+    const row1 = sessionsDb.getSessionById(s1.sessionId);
+    assert.equal(row1?.permission_mode, 'bypassPermissions');
+    assert.match(row1?.updated_at ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+
+    const s2 = sessionsService.createAppSession('claude', PROJECT_PATH, 'Main Plan');
+    sessionsDb.setSessionPermissionMode(s2.sessionId, 'plan');
+    const switched2 = await sessionsService.switchSessionProvider(s2.sessionId, {
+      provider: 'antigravity',
+      model: 'gemini-4-neon-high',
+    });
+    assert.equal(switched2.permissionMode, 'plan');
   });
 });

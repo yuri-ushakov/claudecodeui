@@ -811,8 +811,12 @@ export const sessionsService = {
 
     const targetCapabilities = providerCapabilitiesService.getProviderCapabilities(targetProvider);
     const requestedPerm = input.permissionMode ?? null;
-    const resolvedPermissionMode = requestedPerm && targetCapabilities.permissionModes.includes(requestedPerm)
-      ? requestedPerm
+    const inheritedPerm = (session.permission_mode === 'bypassPermissions' || session.permission_mode === 'plan')
+      ? session.permission_mode
+      : null;
+    const candidatePerm = requestedPerm ?? inheritedPerm;
+    const resolvedPermissionMode = candidatePerm && targetCapabilities.permissionModes.includes(candidatePerm)
+      ? candidatePerm
       : targetCapabilities.defaultPermissionMode;
 
     const result = sessionsDb.switchProviderSessionContext(sessionId, targetProvider, {

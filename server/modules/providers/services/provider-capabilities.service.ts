@@ -156,8 +156,8 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
   },
   antigravity: {
     provider: 'antigravity',
-    permissionModes: ['auto', 'acceptEdits', 'bypassPermissions', 'plan'],
-    defaultPermissionMode: 'auto',
+    permissionModes: ['bypassPermissions', 'auto', 'acceptEdits', 'plan'],
+    defaultPermissionMode: 'bypassPermissions',
     supportsImages: false,
     supportsFiles: true,
     supportsAbort: true,

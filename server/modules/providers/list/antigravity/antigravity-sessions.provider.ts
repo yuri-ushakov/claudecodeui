@@ -79,18 +79,69 @@ function mapAgyToolName(name: string): string {
   }
 }
 
+function unwrapJsonEncodedValue(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === 'string') {
+        return parsed;
+      }
+    } catch {
+      // Leave raw string intact if it is not a JSON-encoded string literal.
+    }
+  }
+  return value;
+}
+
+export function extractAgyErrorText(error: unknown): string | undefined {
+  if (!error) {
+    return undefined;
+  }
+  if (typeof error === 'string') {
+    return error.trim() || undefined;
+  }
+  if (typeof error === 'object') {
+    const record = error as AnyRecord;
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim();
+    }
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return String(error);
+    }
+  }
+  return String(error);
+}
+
+function isErrorToolState(state: unknown): boolean {
+  const upper = typeof state === 'string' ? state.toUpperCase() : '';
+  return upper === 'ERROR' || upper === 'CANCELED' || upper === 'CANCELLED';
+}
+
+function isTerminalToolState(state: unknown): boolean {
+  const upper = typeof state === 'string' ? state.toUpperCase() : '';
+  return upper === 'DONE' || isErrorToolState(upper);
+}
+
 function normalizeAgyToolInput(toolName: string, rawParams: unknown): unknown {
   if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) {
-    return rawParams;
+    return unwrapJsonEncodedValue(rawParams);
   }
   const params = rawParams as AnyRecord;
-  const out: AnyRecord = { ...params };
-  const filePath = params.Path ?? params.TargetFile ?? params.file_path;
+  const out: AnyRecord = {};
+  for (const [key, val] of Object.entries(params)) {
+    out[key] = unwrapJsonEncodedValue(val);
+  }
+  const filePath = out.Path ?? out.TargetFile ?? out.file_path;
   if (typeof filePath === 'string' && !out.file_path) {
     out.file_path = filePath;
   }
-  if (toolName === 'Bash' && typeof params.CommandLine === 'string' && !out.command) {
-    out.command = params.CommandLine;
+  if (toolName === 'Bash' && typeof out.CommandLine === 'string' && !out.command) {
+    out.command = out.CommandLine;
   }
   return out;
 }
@@ -123,17 +174,10 @@ export class AntigravitySessionsProvider implements IProviderSessions {
       ];
     }
 
-    if (event.type === 'tool') {
+    if (event.type === 'tool_use') {
       const mappedName = mapAgyToolName(String(event.toolName || 'tool'));
       const toolId = typeof event.toolId === 'string' ? event.toolId : generateMessageId('agy-tool');
       const toolInput = normalizeAgyToolInput(mappedName, event.toolInput);
-      const isDone = event.state === 'DONE';
-      const hasError = Boolean(event.error);
-      const outputText = typeof event.output === 'string'
-        ? event.output
-        : event.error
-          ? String(event.error)
-          : undefined;
 
       return [
         createNormalizedMessage({
@@ -146,7 +190,58 @@ export class AntigravitySessionsProvider implements IProviderSessions {
           toolId,
           toolName: mappedName,
           toolInput,
-          ...(isDone
+        }),
+      ];
+    }
+
+    if (event.type === 'tool_result') {
+      const toolId = typeof event.toolId === 'string' ? event.toolId : generateMessageId('agy-tool');
+      const state = typeof event.state === 'string' ? event.state.toUpperCase() : '';
+      const errorText = extractAgyErrorText(event.error);
+      const isError = isErrorToolState(state) || Boolean(errorText);
+      const outputText = typeof event.output === 'string'
+        ? event.output
+        : errorText
+          ?? (state === 'CANCELED' || state === 'CANCELLED' ? 'Step was canceled' : '');
+
+      return [
+        createNormalizedMessage({
+          id: `agy-tool-result-${toolId}`,
+          sessionId: sid,
+          timestamp,
+          provider: PROVIDER,
+          kind: 'tool_result',
+          toolId,
+          content: outputText,
+          isError,
+        }),
+      ];
+    }
+
+    if (event.type === 'tool') {
+      const mappedName = mapAgyToolName(String(event.toolName || 'tool'));
+      const toolId = typeof event.toolId === 'string' ? event.toolId : generateMessageId('agy-tool');
+      const toolInput = normalizeAgyToolInput(mappedName, event.toolInput);
+      const isTerminal = isTerminalToolState(event.state);
+      const errorText = extractAgyErrorText(event.error);
+      const hasError = isErrorToolState(event.state) || Boolean(errorText);
+      const outputText = typeof event.output === 'string'
+        ? event.output
+        : errorText
+          ?? (isErrorToolState(event.state) ? 'Step was canceled' : undefined);
+
+      return [
+        createNormalizedMessage({
+          id: `agy-tool-${toolId}`,
+          sessionId: sid,
+          timestamp,
+          provider: PROVIDER,
+          kind: 'tool_use',
+          role: 'assistant',
+          toolId,
+          toolName: mappedName,
+          toolInput,
+          ...(isTerminal
             ? {
                 toolResult: {
                   content: outputText ?? '',
@@ -326,7 +421,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
         if (pending) {
           pending.toolResult = {
             content: entry.content,
-            isError: entry.status === 'ERROR',
+            isError: isErrorToolState(entry.status),
           };
         }
       }

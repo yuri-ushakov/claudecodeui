@@ -503,6 +503,12 @@ function ChatInterface({
       if (!response.ok) {
         throw new Error(payload?.error?.message || payload?.message || `HTTP ${response.status}`);
       }
+      const nextPermissionMode = payload?.data?.permissionMode;
+      if (typeof nextPermissionMode === 'string' && nextPermissionMode) {
+        localStorage.setItem(`permissionMode-${sessionId}`, nextPermissionMode);
+      } else {
+        localStorage.removeItem(`permissionMode-${sessionId}`);
+      }
       setProvider(targetProvider);
       writeSelectedProvider(targetProvider);
       setTokenBudget(null);

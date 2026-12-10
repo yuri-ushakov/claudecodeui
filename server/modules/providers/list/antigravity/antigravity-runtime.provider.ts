@@ -30,19 +30,50 @@ function readNum(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function buildPermissionArgs(permissionMode: string): string[] {
+export function buildPermissionArgs(permissionMode: string): string[] {
   switch (permissionMode) {
-    case 'bypassPermissions':
-      return ['--dangerously-skip-permissions'];
     case 'acceptEdits':
       return ['--mode', 'accept-edits'];
     case 'plan':
       return ['--mode', 'plan'];
     case 'auto':
+      return ['--mode', 'auto'];
+    case 'bypassPermissions':
     case 'default':
     default:
-      return ['--mode', 'auto'];
+      return ['--dangerously-skip-permissions'];
   }
+}
+
+function isTerminalToolState(state: unknown): boolean {
+  const upper = typeof state === 'string' ? state.toUpperCase() : '';
+  return upper === 'DONE' || upper === 'ERROR' || upper === 'CANCELED' || upper === 'CANCELLED';
+}
+
+export function formatDeniedActionsError(
+  deniedActions: unknown[],
+  stderrText: string,
+): string {
+  const names = deniedActions
+    .map((item) => {
+      if (!item || typeof item !== 'object') {
+        return 'tool';
+      }
+      const record = item as AnyRecord;
+      if (typeof record.display_name === 'string' && record.display_name.trim()) {
+        return record.display_name.trim();
+      }
+      if (typeof record.action === 'string' && record.action.trim()) {
+        return record.action.trim();
+      }
+      return 'tool';
+    })
+    .filter(Boolean);
+  const uniqueNames = Array.from(new Set(names));
+  const summary = uniqueNames.length > 0 ? uniqueNames.join(', ') : 'tool';
+  const base = `Antigravity auto-denied permission (${summary}) in headless mode. Switch permission mode to "Bypass Permissions" (or allow the command in ~/.gemini/antigravity-cli/settings.json).`;
+  const trimmedStderr = stderrText.trim();
+  return trimmedStderr ? `${base}\n\n${trimmedStderr}` : base;
 }
 
 function sendMessage(ws: ProviderRuntimeWriter, data: unknown): void {
@@ -95,7 +126,7 @@ async function queryAntigravity(
     model,
     effort,
     files,
-    permissionMode = 'auto',
+    permissionMode = 'bypassPermissions',
     additionalDirectories,
   } = options;
 
@@ -109,10 +140,28 @@ async function queryAntigravity(
   let terminalFailure: { message: string } | null = null as { message: string } | null;
   let errorSurfaced = false;
   let activeModel = resolvedModel;
-  const stepTextBuffers = new Map<number, string>();
+  let activeStreamStepIndex: number | null = null;
   let streamedAnyResponseText = false;
+  const emittedToolSteps = new Set<number>();
+  const completedToolSteps = new Set<number>();
 
   const sessionKey = () => sessionId || capturedSessionId || null;
+  const activeSid = () => capturedSessionId || sessionId || null;
+
+  const flushActiveStream = () => {
+    if (activeStreamStepIndex === null) {
+      return;
+    }
+    activeStreamStepIndex = null;
+    sendMessage(
+      ws,
+      createNormalizedMessage({
+        kind: 'stream_end',
+        sessionId: activeSid(),
+        provider: 'antigravity',
+      }),
+    );
+  };
 
   const args: string[] = [
     '-p',
@@ -225,25 +274,46 @@ async function queryAntigravity(
       const su = parsed.step_update as AnyRecord;
       const stepIndex = readNum(su.step_index);
       const stepType = su.step_type;
+      const state = typeof su.state === 'string' ? su.state.toUpperCase() : '';
 
       if (stepType === 'agent_response') {
-        if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
-          const prev = stepTextBuffers.get(stepIndex) ?? '';
-          const next = prev + su.text_delta;
-          stepTextBuffers.set(stepIndex, next);
+        const delta = typeof su.text_delta === 'string' ? su.text_delta : '';
+        if (delta.length > 0) {
           streamedAnyResponseText = true;
-          const normalized = context.normalizeMessage(
-            {
-              type: 'text',
-              id: `agy-step-${capturedSessionId || sessionId || 'live'}-${stepIndex}`,
-              content: next,
-              model: activeModel,
-            },
-            capturedSessionId || sessionId || null,
-          );
-          for (const msg of normalized) {
-            sendMessage(ws, msg);
+          if (state === 'DONE' && activeStreamStepIndex !== stepIndex) {
+            flushActiveStream();
+            const normalized = context.normalizeMessage(
+              {
+                type: 'text',
+                id: `agy-step-${activeSid() || 'live'}-${stepIndex}`,
+                content: delta,
+                model: activeModel,
+              },
+              activeSid(),
+            );
+            for (const msg of normalized) {
+              sendMessage(ws, msg);
+            }
+          } else {
+            if (activeStreamStepIndex !== null && activeStreamStepIndex !== stepIndex) {
+              flushActiveStream();
+            }
+            activeStreamStepIndex = stepIndex;
+            sendMessage(
+              ws,
+              createNormalizedMessage({
+                kind: 'stream_delta',
+                content: delta,
+                sessionId: activeSid(),
+                provider: 'antigravity',
+              }),
+            );
+            if (state === 'DONE') {
+              flushActiveStream();
+            }
           }
+        } else if (state === 'DONE' && activeStreamStepIndex === stepIndex) {
+          flushActiveStream();
         }
 
         const budget = buildTokenBudget(su.usage, activeModel);
@@ -254,7 +324,7 @@ async function queryAntigravity(
               kind: 'status',
               text: 'token_budget',
               tokenBudget: budget,
-              sessionId: capturedSessionId || sessionId || null,
+              sessionId: activeSid(),
               provider: 'antigravity',
             }),
           );
@@ -263,27 +333,46 @@ async function queryAntigravity(
       }
 
       if (stepType === 'tool') {
+        flushActiveStream();
         const toolInfo = (su.tool_info ?? {}) as AnyRecord;
-        const normalized = context.normalizeMessage(
-          {
-            type: 'tool',
-            toolId: `${capturedSessionId || sessionId || 'live'}-${stepIndex}`,
-            toolName: su.tool_name || toolInfo.name || 'tool',
-            toolInput: toolInfo.parameters,
-            output: toolInfo.output,
-            error: toolInfo.error,
-            state: su.state,
-          },
-          capturedSessionId || sessionId || null,
-        );
-        for (const msg of normalized) {
-          sendMessage(ws, msg);
+        const toolId = `${activeSid() || 'live'}-${stepIndex}`;
+        if (!emittedToolSteps.has(stepIndex)) {
+          emittedToolSteps.add(stepIndex);
+          const normalized = context.normalizeMessage(
+            {
+              type: 'tool_use',
+              toolId,
+              toolName: su.tool_name || toolInfo.name || 'tool',
+              toolInput: toolInfo.parameters,
+            },
+            activeSid(),
+          );
+          for (const msg of normalized) {
+            sendMessage(ws, msg);
+          }
+        }
+        if (isTerminalToolState(state) && !completedToolSteps.has(stepIndex)) {
+          completedToolSteps.add(stepIndex);
+          const normalized = context.normalizeMessage(
+            {
+              type: 'tool_result',
+              toolId,
+              output: toolInfo.output,
+              error: toolInfo.error,
+              state,
+            },
+            activeSid(),
+          );
+          for (const msg of normalized) {
+            sendMessage(ws, msg);
+          }
         }
       }
       return;
     }
 
     if (eventType === 'result' && parsed.result && typeof parsed.result === 'object') {
+      flushActiveStream();
       const res = parsed.result as AnyRecord;
       const convId = typeof res.conversation_id === 'string' ? res.conversation_id : null;
       if (convId && !capturedSessionId) {
@@ -296,26 +385,40 @@ async function queryAntigravity(
         sessionsDb.updateSessionTranscriptPath(sessionId, getAntigravityTranscriptPath(capturedSessionId));
       }
 
+      const deniedActions = Array.isArray(res.denied_actions) ? res.denied_actions : [];
+      const hasResponseText = typeof res.response === 'string' && res.response.trim().length > 0;
+
       if (res.status === 'ERROR') {
         const errMsg = typeof res.error === 'string' && res.error ? res.error : 'Antigravity run failed';
         terminalFailure = { message: errMsg };
         errorSurfaced = true;
         const normalized = context.normalizeMessage(
           { type: 'error', message: errMsg },
-          capturedSessionId || sessionId || null,
+          activeSid(),
         );
         for (const msg of normalized) {
           sendMessage(ws, msg);
         }
-      } else if (typeof res.response === 'string' && res.response.trim() && !streamedAnyResponseText) {
+      } else if (deniedActions.length > 0 && !hasResponseText && !streamedAnyResponseText) {
+        const errMsg = formatDeniedActionsError(deniedActions, stderrChunks.join(''));
+        terminalFailure = { message: errMsg };
+        errorSurfaced = true;
+        const normalized = context.normalizeMessage(
+          { type: 'error', message: errMsg },
+          activeSid(),
+        );
+        for (const msg of normalized) {
+          sendMessage(ws, msg);
+        }
+      } else if (hasResponseText && !streamedAnyResponseText) {
         const normalized = context.normalizeMessage(
           {
             type: 'text',
-            id: `agy-result-${capturedSessionId || sessionId || 'live'}`,
-            content: res.response.trim(),
+            id: `agy-result-${activeSid() || 'live'}`,
+            content: (res.response as string).trim(),
             model: activeModel,
           },
-          capturedSessionId || sessionId || null,
+          activeSid(),
         );
         for (const msg of normalized) {
           sendMessage(ws, msg);
@@ -330,7 +433,7 @@ async function queryAntigravity(
             kind: 'status',
             text: 'token_budget',
             tokenBudget: budget,
-            sessionId: capturedSessionId || sessionId || null,
+            sessionId: activeSid(),
             provider: 'antigravity',
           }),
         );
@@ -344,6 +447,7 @@ async function queryAntigravity(
       child.on('error', reject);
       child.on('close', (code) => {
         rl.close();
+        flushActiveStream();
         const key = sessionKey();
         const runSession = key ? activeAntigravitySessions.get(key) : undefined;
         const wasAborted = runSession?.status === 'aborted';
