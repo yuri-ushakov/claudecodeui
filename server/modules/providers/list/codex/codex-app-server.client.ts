@@ -86,7 +86,7 @@ export type CodexThreadFork = {
  */
 async function withAppServer<T>(
   run: (helpers: {
-    call: (method: string, params: unknown) => Promise<unknown>;
+    call: (method: string, params: unknown, onSend?: () => void) => Promise<unknown>;
     /** Registers a handler for every notification (no `id`) the app-server sends. Returns a function that removes it. */
     onNotification: (handler: NotificationHandler) => () => void;
     /**
@@ -203,7 +203,7 @@ async function withAppServer<T>(
   child.stdout?.on('error', (error) => failPending(error.message));
   child.stderr?.on('error', () => {});
 
-  const call = (method: string, params: unknown): Promise<unknown> =>
+  const call = (method: string, params: unknown, onSend?: () => void): Promise<unknown> =>
     new Promise((resolve, reject) => {
       if (exitReason) {
         reject(new AppError(`Codex app-server is not running: ${exitReason}`, {
@@ -235,6 +235,7 @@ async function withAppServer<T>(
         resolve(response.result);
       });
 
+      onSend?.();
       child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
@@ -319,7 +320,7 @@ export const codexAppServer = {
   /** Keeps one loaded thread through compact confirmation and post item injection. */
   withCompactThread(
     input: CompactThreadInput,
-    run: (controls: { compactThread(): Promise<boolean>; injectItems(text: string): Promise<void> }) => Promise<void>,
+    run: (controls: { compactThread(onSend: () => void): Promise<boolean>; injectItems(text: string): Promise<void> }) => Promise<void>,
   ): Promise<void> {
     const { threadId, cwd, model, sandbox, approvalPolicy, config, signal, onSpawn, verifyHooks } = input;
     return withAppServer(async ({ call, onNotification, onExit }) => {
@@ -331,7 +332,7 @@ export const codexAppServer = {
       if (verifyHooks && !verifyHooks(await call('hooks/list', { threadId }))) throw new Error('COMPACT_HOOKS_UNVERIFIED');
 
       await run({
-        async compactThread() {
+        async compactThread(onSend) {
           signal.throwIfAborted();
           let turnId: string | undefined;
           let itemComplete = false;
@@ -354,7 +355,7 @@ export const codexAppServer = {
           const abort = () => acknowledge(false);
           signal.addEventListener('abort', abort, { once: true });
           try {
-            const ack = await call('thread/compact/start', { threadId });
+            const ack = await call('thread/compact/start', { threadId }, onSend);
             return !!ack && await terminal;
           } finally {
             signal.removeEventListener('abort', abort);

@@ -12,7 +12,7 @@ import type {
 import { useDropzone } from 'react-dropzone';
 import { useTranslation } from 'react-i18next';
 
-import { api, ApiRequestError } from '@/shared/api';
+import { api, ApiRequestError, readApiJson } from '@/shared/api';
 import {
   MAX_CHAT_ATTACHMENT_COUNT,
   MAX_CHAT_ATTACHMENT_SIZE_BYTES,
@@ -534,9 +534,9 @@ export function useChatComposerState({
   const compactRequestRef = useRef<{ sessionId: string; focus: string; requestId: string; sending: boolean } | null>(null);
   const requestCompact = useCallback(async (focus: string, submittedText?: string, hasAttachments = attachedFiles.length > 0) => {
     const sessionId = sessionKey;
-    if (!sessionId || hasAttachments || (focus && provider !== 'claude')) {
+    if (!sessionId || hasAttachments) {
       addMessage({ type: 'error', timestamp: Date.now(), content: t(
-        hasAttachments ? 'misc.compactAttachments' : focus ? 'misc.compactArguments' : 'misc.compactNeedsSession',
+        hasAttachments ? 'misc.compactAttachments' : 'misc.compactNeedsSession',
       ) });
       return;
     }
@@ -550,21 +550,26 @@ export function useChatComposerState({
     const scope = draftScopeRef.current;
     try {
       const response = await api.compactSession(sessionId, { requestId: request.requestId, ...(focus ? { focus } : {}) });
-      if (!response.ok) throw new Error(t('misc.compactUnavailable'));
+      if (!response.ok) await readApiJson(response);
       if (compactRequestRef.current === request) compactRequestRef.current = null;
       if (submittedText !== undefined && scope === draftScopeRef.current && inputValueRef.current === submittedText) {
         setInput('');
         inputValueRef.current = '';
         if (scope) writeDraftText(scope, '');
       }
-    } catch {
+    } catch (error) {
       if (sessionKeyRef.current === sessionId) {
-        addMessage({ type: 'error', timestamp: Date.now(), content: t('misc.compactUnavailable') });
+        const unsupportedArguments = focus && error instanceof ApiRequestError
+          && error.code === 'INVALID_COMPACTION_REQUEST';
+        addMessage({
+          type: 'error', timestamp: Date.now(),
+          content: t(unsupportedArguments ? 'misc.compactArguments' : 'misc.compactUnavailable'),
+        });
       }
     } finally {
       request.sending = false;
     }
-  }, [addMessage, attachedFiles.length, provider, sessionKey, setInput, t]);
+  }, [addMessage, attachedFiles.length, sessionKey, setInput, t]);
 
   const executeCommand = useCallback(
     async (command: SlashCommand, rawInput?: string, options?: { preserveInput?: boolean }) => {
@@ -585,7 +590,9 @@ export function useChatComposerState({
           .match(new RegExp(`^${escapeRegExp(command.name)}(?=\\s|$)([\\s\\S]*)`));
         const rawArgs = commandMatch ? commandMatch[1].trim() : '';
         if (command.name === '/compact') {
-          await requestCompact(rawArgs, commandMatch ? effectiveInput : undefined);
+          const prefix = effectiveInput.trimStart();
+          const submitted = commandMatch || (prefix.startsWith('/') && command.name.startsWith(prefix));
+          await requestCompact(rawArgs, submitted ? effectiveInput : undefined);
           return;
         }
         const args = rawArgs ? rawArgs.split(/\s+/) : [];

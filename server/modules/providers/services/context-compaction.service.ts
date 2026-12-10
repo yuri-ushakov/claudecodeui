@@ -90,6 +90,7 @@ function uncertain(operation: ContextCompaction, code: string, writerExited = fa
   return contextCompactionsDb.update(operation, {
     phase: 'uncertain', code, retryAt: Date.now() + BACKOFF,
     writerPid: writerExited ? undefined : operation.writerPid,
+    nativeWriterPid: writerExited ? undefined : operation.nativeWriterPid,
   });
 }
 
@@ -135,8 +136,15 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
       ? { phase: 'post_pending', code, retryAt: Date.now() + 30_000 }
       : { phase: 'failed', code });
   }
-  if (operation.phase === 'requested' && adapter.readyToCompact && !await adapter.readyToCompact(operation)) {
-    return contextCompactionsDb.update(operation, { phase: 'failed', code: 'COMPACT_NATIVE_BUSY' });
+  if (operation.phase === 'requested' && adapter.readyToCompact) {
+    if (!operation.target.transcriptPath) {
+      const transcriptPath = session.jsonl_path ?? await adapter.transcriptPath(operation.target.nativeId, root);
+      if (!transcriptPath) return contextCompactionsDb.update(operation, { phase: 'failed', code: 'COMPACT_TRANSCRIPT_UNAVAILABLE' });
+      operation = { ...operation, target: { ...operation.target, transcriptPath } };
+    }
+    if (!await adapter.readyToCompact(operation)) {
+      return contextCompactionsDb.update(operation, { phase: 'failed', code: 'COMPACT_NATIVE_BUSY' });
+    }
   }
   if (operation.phase === 'requested' && adapter.hookOwner === 'native') {
     const next = contextCompactionsDb.update(operation, { phase: 'pre_done' });
@@ -144,7 +152,7 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
     operation = next;
   }
   if (operation.phase === 'requested' && policy) {
-    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled' });
+    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled', code: 'COMPACT_CANCELLED' });
     const intent = contextCompactionsDb.update(operation, { code: 'COMPACT_PRE_RUNNING' });
     if (!intent) return null;
     let running = intent;
@@ -163,10 +171,10 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
   }
 
   if (operation.phase === 'pre_done') {
-    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled' });
+    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled', code: 'COMPACT_CANCELLED' });
     const target = {
       ...operation.target,
-      transcriptPath: session.jsonl_path ?? adapter.transcriptPath(operation.target.nativeId, root),
+      transcriptPath: session.jsonl_path ?? (operation.target.transcriptPath || await adapter.transcriptPath(operation.target.nativeId, root)),
       model: operation.trigger === 'manual' ? session.model : operation.target.model,
       effort: session.effort,
       permissionMode: session.permission_mode,
@@ -175,7 +183,7 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
     if (!nativeCursor) {
       return contextCompactionsDb.update(operation, { phase: 'failed', code: 'COMPACT_TRANSCRIPT_UNAVAILABLE' });
     }
-    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled' });
+    if (signal.aborted) return contextCompactionsDb.update(operation, { phase: 'cancelled', code: 'COMPACT_CANCELLED' });
     const intent = contextCompactionsDb.update(operation, { phase: 'executing', nativeCursor, target });
     if (!intent) return null;
     let running = intent;
@@ -190,14 +198,18 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
     const confirm = async (
       execution: CompactionExecution, inject?: (text: string) => Promise<void>,
     ) => {
-      if (execution.code === 'COMPACT_CLI_UNVERIFIED' || execution.code === 'COMPACT_HOOKS_UNVERIFIED'
+      if (execution.effectStarted === false
+        || execution.code === 'COMPACT_CLI_UNVERIFIED' || execution.code === 'COMPACT_HOOKS_UNVERIFIED'
         || execution.code === 'COMPACT_NATIVE_BUSY') {
-        final = contextCompactionsDb.update(running, { phase: 'failed', code: execution.code, writerPid: undefined });
+        final = contextCompactionsDb.update(running, {
+          phase: execution.code === 'COMPACT_CANCELLED' ? 'cancelled' : 'failed',
+          code: execution.code, writerPid: undefined, nativeWriterPid: undefined,
+        });
         return;
       }
       if (!execution.streamConfirmed) {
         const code = adapter.runManaged ? 'COMPACT_RESTART_UNCERTAIN' : execution.code ?? 'COMPACT_UNCERTAIN';
-        final = uncertain(running, code);
+        final = uncertain(running, code, Boolean(adapter.runManaged));
         return;
       }
       const streamed = contextCompactionsDb.update(running, { streamConfirmed: true });
@@ -214,15 +226,25 @@ async function advance(operation: ContextCompaction, signal: AbortSignal, writer
         final = contextCompactionsDb.update(confirmed, {
           phase: !confirmed.hasHooks ? 'completed' : 'post_ready',
           code: confirmed.hasHooks && !execution.nativePostReady ? 'COMPACT_POST_UNCERTAIN' : null,
-          writerPid: undefined,
+          writerPid: undefined, nativeWriterPid: undefined,
         });
         return;
       }
       if (confirmed.hasHooks) writer.send(statusEvent(confirmed));
       if (policy) final = await advancePost(confirmed, adapter, policy, signal, inject);
     };
-    if (adapter.runManaged) await adapter.runManaged(intent, signal, writer, onSpawn, confirm);
-    else if (adapter.run) await confirm(await adapter.run(intent.target, signal, onSpawn));
+    if (adapter.runManaged) {
+      try {
+        await adapter.runManaged(intent, signal, writer, onSpawn, confirm);
+      } finally {
+        // Keep the PID while confirmation and any inline post delivery still own the writer.
+        const latest = contextCompactionsDb.latest(intent.appSessionId);
+        if (latest?.id === intent.id && latest.nativeWriterPid) {
+          const released = contextCompactionsDb.update(latest, { nativeWriterPid: undefined });
+          if (released && released.phase !== 'executing') final = released;
+        }
+      }
+    } else if (adapter.run) await confirm(await adapter.run(intent.target, signal, onSpawn));
     return final;
   }
   return policy ? advancePost(operation, adapter, policy, signal) : null;
@@ -314,6 +336,8 @@ export const contextCompactionService = {
     const replay = contextCompactionsDb.byRequest(appId, requestId);
     if (replay) return { sessionId: appId, requestId, compactionId: replay.id, phase: replay.phase };
     const check = await eligibility(session);
+    const transcriptPath = !check.reason && session.provider_session_id && check.adapter && check.root
+      ? session.jsonl_path ?? await check.adapter.transcriptPath(session.provider_session_id, check.root) : '';
     const latest = contextCompactionsDb.latest(appId);
     const active = contextCompactionsDb.active(appId);
     if (!active && latest && sameSegment(latest, session)
@@ -334,7 +358,7 @@ export const contextCompactionService = {
     const target = {
       ...(focus ? { focus } : {}),
       cwd: check.root, nativeId: session.provider_session_id,
-      transcriptPath: session.jsonl_path ?? check.adapter.transcriptPath(session.provider_session_id, check.root),
+      transcriptPath: current.jsonl_path ?? transcriptPath,
       model: current.model, effort: current.effort, permissionMode: current.permission_mode,
     };
     const accepted = contextCompactionsDb.accept(requestRow(session, target, !!check.policy?.hooks, null, !!check.adapter.injectPost), requestId)!;
@@ -355,7 +379,7 @@ export const contextCompactionService = {
       const sample = await providerTokenUsageService.readCurrentCodexContextUsage(
         appSessionId, session.provider_session_id, 0, session.model ?? undefined,
       );
-      window = await adapter.verifiedAutoWindow(session.model, sample?.state === 'known' ? sample.window : null);
+      window = await adapter.verifiedAutoWindow(session.model, sample?.window ?? null);
     }
     const autoThreshold = policy ? compactionThreshold(policy.configured, window) : null;
     const blocked = reason ?? (waiting ? operation?.code ?? 'COMPACT_RECOVERY_REQUIRED' : null);
@@ -428,7 +452,8 @@ export const contextCompactionService = {
       if (operation) {
         if (!unchanged(operation) || !contextCompactionsDb.update(operation, {
           phase: operation.phase === 'uncertain' ? 'uncertain' : 'cancelled',
-          code: 'COMPACT_CONTEXT_DISCARDED', postPayload: null, delivery: null, retryAt: 0, writerPid: undefined,
+          code: 'COMPACT_CONTEXT_DISCARDED', postPayload: null, delivery: null, retryAt: 0,
+          writerPid: undefined, nativeWriterPid: undefined,
         })) throw busy();
       } else if (chatRunRegistry.blocksInterruption(appId)) {
         throw busy();
@@ -451,9 +476,11 @@ export const contextCompactionService = {
     if (!session?.provider_session_id || session.provider_session_id !== usage.providerSessionId
       || (session.model && session.model !== model)) return;
     const { adapter, policy, reason, version } = await eligibility(session);
+    if (!adapter || adapter.autoOwner === 'native' || !policy || reason || !version) return;
+    const transcriptPath = session.jsonl_path ?? await adapter.transcriptPath(session.provider_session_id, policy.root);
     const run = chatRunRegistry.getRun(appId);
     const current = sessionsDb.getSessionById(appId);
-    if (!adapter || adapter.autoOwner === 'native' || !policy || reason || !version || run?.id !== runId || run.status !== 'running'
+    if (run?.id !== runId || run.status !== 'running'
       || !usage.sampledAt || !(Date.parse(usage.sampledAt) >= run.startedAt)
       || current?.model !== session.model || current?.provider_session_id !== session.provider_session_id
       || current.project_path !== session.project_path || current.isArchived
@@ -472,7 +499,7 @@ export const contextCompactionService = {
     }
     if (usage.used >= threshold) contextCompactionsDb.accept(requestRow(session, {
       cwd: policy.root, nativeId: session.provider_session_id,
-      transcriptPath: session.jsonl_path ?? adapter.transcriptPath(session.provider_session_id, policy.root),
+      transcriptPath,
       model, effort: session.effort, permissionMode: session.permission_mode,
     }, !!policy.hooks, runId));
   },
@@ -483,7 +510,7 @@ export const contextCompactionService = {
     const active = controllers.get(operation.id);
     if (active) active.controller.abort();
     else if (operation.phase === 'requested' || operation.phase === 'pre_done') {
-      contextCompactionsDb.update(operation, { phase: 'cancelled' });
+      contextCompactionsDb.update(operation, { phase: 'cancelled', code: 'COMPACT_CANCELLED' });
       void chatRunRegistry.requestSlotPass(appId, undefined, this.dispatch);
     } else return false;
     return true;
@@ -506,7 +533,7 @@ export const contextCompactionService = {
     if (operation.retryAt > Date.now() || (operation.phase === 'post_pending' && operation.postAttempts >= 3)
       || providerRuntimeService.hasBackgroundWork(appId)
       || providerRuntimeService.getPendingApprovalsForSession(appId).length > 0) return true;
-    if (operation.writerPid && (await providerRegistry.resolveProvider(operation.provider).compaction?.hasLiveWriter(operation)
+    if ((operation.writerPid || operation.nativeWriterPid) && (await adapter?.hasLiveWriter(operation)
       || !unchanged(operation))) return true;
     const slot = chatRunRegistry.startRun({
       appSessionId: appId, provider: operation.provider, providerSessionId: operation.target.nativeId,
@@ -575,7 +602,9 @@ export const contextCompactionService = {
         const boundary = !writerAlive && operation.streamConfirmed && operation.nativeCursor && adapter
           ? await adapter.boundary(operation.target, operation.nativeCursor, RECOVERY_TAIL) : null;
         if (boundary) {
-          contextCompactionsDb.update(operation, { phase: 'compact_confirmed', boundary, writerPid: undefined });
+          contextCompactionsDb.update(operation, {
+            phase: 'compact_confirmed', boundary, writerPid: undefined, nativeWriterPid: undefined,
+          });
         } else {
           uncertain(operation, writerAlive || !operation.streamConfirmed
             ? 'COMPACT_RESTART_UNCERTAIN' : 'COMPACT_UNCERTAIN', !writerAlive);

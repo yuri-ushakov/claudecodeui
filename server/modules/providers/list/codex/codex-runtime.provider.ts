@@ -340,7 +340,7 @@ async function queryCodex(
     const sample = policy && sessionId && providerSessionId && resolvedModel
       ? await context.readContextUsage?.(sessionId, providerSessionId, 0, resolvedModel)
       : null;
-    const window = await verifiedCodexAutoWindow(resolvedModel ?? null, sample?.state === 'known' ? sample.window : null);
+    const window = await verifiedCodexAutoWindow(resolvedModel ?? null, sample?.window ?? null);
     const configured = policy && window && (!policy.hooks || await codexCompaction.supportsPost(policy.root))
       ? Math.min(policy.configured, Math.floor(window * 0.90)) : null;
     const config = configured === null ? undefined : {

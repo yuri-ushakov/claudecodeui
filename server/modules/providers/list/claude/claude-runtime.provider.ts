@@ -261,14 +261,19 @@ function applyClaudeEffort(sdkOptions: AnyRecord, resolvedEffort: string | undef
 }
 
 /**
- * The pid of the CLI process behind an SDK query, for the log; `?` when the
- * SDK does not expose it (a test double, or a query not spawned yet).
+ * The PID of the CLI process behind an SDK query, when the SDK exposes it.
  * @param {Object|null} queryInstance - SDK query
- * @returns {number|string}
+ * @returns {number|undefined}
  */
 function processPid(queryInstance: (ClaudeQuery & { transport?: { process?: { pid?: number } } }) | null) {
   const pid = queryInstance?.transport?.process?.pid;
-  return typeof pid === 'number' ? pid : '?';
+  return typeof pid === 'number' ? pid : undefined;
+}
+
+/** Used by the compaction adapter to identify a retained CLI and check whether it is serving a turn. */
+export function getClaudeHeldWriter(sessionId: string) {
+  const held = getHeldSession(sessionId);
+  return held && { pid: processPid(held.instance), isTurnActive: held.busy };
 }
 
 function createRequestId() {
@@ -1095,7 +1100,7 @@ async function buildPromptMessages(command: string, images: unknown, files: unkn
  * @param {Array<Object>} messages - SDKUserMessage records to send
  * @returns {{ stream: AsyncIterable, release: () => void, push: (message: unknown) => boolean }}
  */
-function createHeldPromptStream(messages: unknown[]) {
+function createHeldPromptStream(messages: unknown[], start?: () => boolean) {
   // Messages pushed while parked, waiting for the CLI to read them.
   const pending: unknown[] = [];
   let released = false;
@@ -1117,6 +1122,7 @@ function createHeldPromptStream(messages: unknown[]) {
   };
 
   const stream = (async function* () {
+    if (start?.() === false) return;
     // The turn's own prompt always goes out, as it did before steering existed.
     for (const message of messages) {
       yield message;
@@ -1398,7 +1404,7 @@ export async function queryClaudeSDK(
   const logHeldDecision = (decision: string, previous: HeldClaudeSession | null, mismatches: string[] = [], instance: ClaudeQuery | null = queryInstance) => {
     const previousNote = previous ? `previous=held(age=${previous.ageSeconds ?? '?'}s)` : 'previous=none';
     const mismatchNote = mismatches.length > 0 ? ` mismatch=${mismatches.join(',')}` : '';
-    console.log(`[Claude SDK] held: session=${sessionKey()} turn=${options.turnSource || 'unknown'} pid=${processPid(instance)} keepSessionAlive=${keepSessionAlive} policy=${options.toolsSettingsSource || 'client'} ${previousNote} decision=${decision}${mismatchNote}`);
+    console.log(`[Claude SDK] held: session=${sessionKey()} turn=${options.turnSource || 'unknown'} pid=${processPid(instance) ?? '?'} keepSessionAlive=${keepSessionAlive} policy=${options.toolsSettingsSource || 'client'} ${previousNote} decision=${decision}${mismatchNote}`);
   };
 
   // Delivers a message into this run while its turn is going. Priority `next`
@@ -1724,7 +1730,7 @@ export async function queryClaudeSDK(
       // gets this turn's messages and nothing more.
       let heldPrompt = heldSession
         ? { stream: heldSession.promptStream(), release: () => {}, push: (_message: unknown) => false }
-        : createHeldPromptStream(promptMessages);
+        : createHeldPromptStream(promptMessages, options.managedCompactStart);
       releasePromptStream = heldPrompt.release;
       pushPromptMessage = heldPrompt.push;
       try {
@@ -1744,7 +1750,7 @@ export async function queryClaudeSDK(
         heldPrompt.release();
         heldSession?.close();
         heldSession = null;
-        heldPrompt = createHeldPromptStream(promptMessages);
+        heldPrompt = createHeldPromptStream(promptMessages, options.managedCompactStart);
         releasePromptStream = heldPrompt.release;
         pushPromptMessage = heldPrompt.push;
         queryInstance = createQuery({
@@ -2004,12 +2010,12 @@ export async function queryClaudeSDK(
         if (boundary) publish({ ...sample, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' });
         if (afterBoundary && sessionId && providerSession && context.readContextUsage) {
           const revision = ++usageRevision;
-          void context.readContextUsage(sessionId, providerSession, usageStartedAt, mainThreadModel ?? undefined).then((canonical) => {
-            if (canonical && revision === usageRevision) {
-              contextEpoch = canonical.contextEpoch;
-              publish(canonical);
+          void context.readContextUsage(sessionId, providerSession, usageStartedAt, mainThreadModel ?? undefined).catch(() => null).then((canonical) => {
+            if (revision === usageRevision) {
+              if (canonical) contextEpoch = canonical.contextEpoch;
+              if (canonical || !boundary) publish(canonical ?? { ...sample, state: 'stale', reason: 'AWAITING_FRESH_CONTEXT' });
             }
-          }).catch(() => {});
+          });
         } else if (!boundary) {
           publish(sample);
         }
@@ -2070,6 +2076,10 @@ export async function queryClaudeSDK(
       // handler stays attached afterwards for whatever the process pushes
       // between turns, and it answers the session's idle timer with whether
       // it is still holding for background work.
+      if (managedCompact && options.managedCompactStart?.() === false) {
+        if (heldTurnReserved) heldSession.cancelReservation();
+        return;
+      }
       await heldSession.runTurn({
         promptMessages,
         onMessage: handleTurnMessage,

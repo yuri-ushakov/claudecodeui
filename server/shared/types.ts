@@ -1964,7 +1964,10 @@ export type CompactionTarget = {
 export type CompactionExecution = {
   streamConfirmed: boolean;
   code: 'COMPACT_TIMEOUT' | 'COMPACT_CANCELLED' | 'COMPACT_UNCERTAIN' | 'COMPACT_CLI_UNVERIFIED'
-    | 'COMPACT_NATIVE_BUSY' | 'COMPACT_HOOKS_UNVERIFIED' | null;
+    | 'COMPACT_NATIVE_BUSY' | 'COMPACT_HOOKS_UNVERIFIED' | 'COMPACT_THREAD_CHANGED'
+    | 'COMPACT_START_FAILED' | 'COMPACT_NATIVE_REJECTED' | null;
+  /** False only when the adapter can rule out a native compact effect. */
+  effectStarted?: false;
   nativePostReady?: boolean;
   /** If the SDK reports a boundary UUID, the disk receipt must carry the same UUID. */
   boundaryKey?: string;
@@ -1976,7 +1979,7 @@ export type ContextCompactionAdapter = {
   hookOwner?: 'native';
   autoOwner?: 'native';
   acceptsArguments?: boolean;
-  transcriptPath(nativeId: string, cwd?: string): string;
+  transcriptPath(nativeId: string, cwd?: string): string | Promise<string>;
   cursor(file: string): Promise<CompactionCursor | null>;
   probe(): Promise<string | null>;
   verifiedWindow(version: string, model: string | null): number | null;

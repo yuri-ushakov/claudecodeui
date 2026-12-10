@@ -7,6 +7,8 @@ import path from 'node:path';
 import type { AnyRecord, CompactionExecution, ContextCompactionAdapter } from '@/shared/types.js';
 import { compactionTranscriptCursor, hasCompactionWriter, readCompactionTranscriptAfter } from '@/shared/utils.js';
 
+import { providerTokenUsageService } from '../../services/provider-token-usage.service.js';
+
 import { codexAppServer } from './codex-app-server.client.js';
 import { createCodexProcessEnv, resolveCodexCli } from './codex-cli.js';
 import { createCodexCompactionReader } from './codex-rollout-compaction.js';
@@ -39,7 +41,8 @@ function projectHookHashes(response: unknown, cwd: string): string[] | null {
   if (!Array.isArray(entries) || entries.length !== 1 || entries[0]?.cwd !== cwd
     || entries[0].errors?.length !== 0 || !Array.isArray(entries[0].hooks)) return null;
   const hooks = entries[0].hooks.filter((hook: AnyRecord) =>
-    hook.eventName === 'preCompact' || hook.eventName === 'postCompact' || hook.eventName === 'sessionStart');
+    hook.eventName === 'preCompact' || hook.eventName === 'postCompact'
+    || (hook.eventName === 'sessionStart' && (!hook.matcher || new RegExp(hook.matcher).test('compact'))));
   const sourcePath = path.join(cwd, '.codex', 'hooks.json');
   const pre = hooks.filter((hook: AnyRecord) => hook.eventName === 'preCompact');
   const post = hooks.filter((hook: AnyRecord) => hook.eventName === 'sessionStart');
@@ -111,7 +114,7 @@ export const codexCompaction: ContextCompactionAdapter = {
   mode: 'in-place',
   autoOwner: 'native',
   probe: async () => resolveCodexCli()?.probe.version === VERSION ? VERSION : null,
-  transcriptPath: () => '',
+  transcriptPath: async (nativeId) => await providerTokenUsageService.resolveCodexTranscriptPath(nativeId) ?? '',
   cursor: compactionTranscriptCursor,
   verifiedWindow: () => null,
   verifiedAutoWindow: verifiedCodexAutoWindow,
@@ -122,24 +125,34 @@ export const codexCompaction: ContextCompactionAdapter = {
   },
   async runManaged(operation, signal, _writer, onSpawn, confirm) {
     if (!await codexCompaction.readyToCompact!(operation)) {
-      return confirm({ streamConfirmed: false, code: 'COMPACT_NATIVE_BUSY' });
+      return confirm({ streamConfirmed: false, effectStarted: false, code: 'COMPACT_NATIVE_BUSY' });
     }
     const hashes = operation.hasHooks ? await readProjectHookHashes(operation.target.cwd) : undefined;
-    if (hashes === null) return confirm({ streamConfirmed: false, code: 'COMPACT_HOOKS_UNVERIFIED' });
+    if (hashes === null) return confirm({ streamConfirmed: false, effectStarted: false, code: 'COMPACT_HOOKS_UNVERIFIED' });
+    const options = resumeOptions(operation, signal, onSpawn, hashes);
+    let sent = false;
     let finishing = false;
+    let execution: CompactionExecution;
     try {
-      await codexAppServer.withCompactThread(resumeOptions(operation, signal, onSpawn, hashes), async (rpc) => {
-        const streamConfirmed = await rpc.compactThread();
+      await codexAppServer.withCompactThread(options, async (rpc) => {
+        const streamConfirmed = await rpc.compactThread(() => { sent = true; });
+        if (!streamConfirmed) return;
         finishing = true;
-        await confirm({ streamConfirmed, code: null }, rpc.injectItems);
+        await confirm({ streamConfirmed: true, code: null }, rpc.injectItems);
       });
+      execution = { streamConfirmed: false, code: 'COMPACT_UNCERTAIN' };
     } catch (error) {
       if (finishing) throw error;
       const message = error instanceof Error ? error.message : '';
-      const code: CompactionExecution['code'] = message === 'COMPACT_NATIVE_BUSY' || message === 'COMPACT_HOOKS_UNVERIFIED'
-        ? message : signal.aborted ? 'COMPACT_CANCELLED' : 'COMPACT_UNCERTAIN';
-      await confirm({ streamConfirmed: false, code });
+      const code = message === 'COMPACT_THREAD_CHANGED' || message === 'COMPACT_NATIVE_BUSY' || message === 'COMPACT_HOOKS_UNVERIFIED'
+        ? message : sent ? 'COMPACT_UNCERTAIN' : 'COMPACT_START_FAILED';
+      execution = { streamConfirmed: false, code };
     }
+    if (finishing) return;
+    if (signal.aborted) execution.code = 'COMPACT_CANCELLED';
+    else if (options.signal.aborted) execution.code = 'COMPACT_TIMEOUT';
+    if (!sent) execution.effectStarted = false;
+    await confirm(execution);
   },
   async boundary(target, cursor, limit) {
     const rows = await readCompactionTranscriptAfter(target.transcriptPath, cursor, limit);

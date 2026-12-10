@@ -1814,10 +1814,13 @@ export async function readCompactionTranscriptAfter(
   }
 }
 
-/** Recovery checks journaled native and hook writers as well as CLI invocations resuming the native ID. */
-export async function hasCompactionWriter(operation: ContextCompaction): Promise<boolean> {
+/**
+ * Recovery checks journaled writers and CLI invocations resuming the native ID.
+ * Only the provider's own idle retained CLI may be excluded from the process checks.
+ */
+export async function hasCompactionWriter(operation: ContextCompaction, idleNativePid?: number): Promise<boolean> {
   for (const pid of [operation.nativeWriterPid, operation.writerPid]) {
-    if (!pid) continue;
+    if (!pid || (pid === idleNativePid && pid !== operation.writerPid)) continue;
     try {
       const grouped = process.platform !== 'win32' && pid === operation.writerPid;
       process.kill(grouped ? -pid : pid, 0);
@@ -1826,14 +1829,14 @@ export async function hasCompactionWriter(operation: ContextCompaction): Promise
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return true;
     }
   }
-  if (process.platform === 'win32') return !operation.nativeWriterPid;
+  if (process.platform === 'win32') return !operation.nativeWriterPid && !idleNativePid;
   try {
-    const { stdout } = await promisify(execFile)('/bin/ps', ['-ww', '-eo', 'stat=,args='], {
+    const { stdout } = await promisify(execFile)('/bin/ps', ['-ww', '-eo', 'pid=,stat=,args='], {
       timeout: 2_000, maxBuffer: 4 * 1024 * 1024,
     });
     return stdout.split('\n').some((line) => {
-      const [state, ...argv] = line.trim().split(/\s+/);
-      return !state.startsWith('Z') && argv.includes(operation.target.nativeId)
+      const [pid, state, ...argv] = line.trim().split(/\s+/);
+      return Boolean(state) && Number(pid) !== idleNativePid && !state.startsWith('Z') && argv.includes(operation.target.nativeId)
         && argv.some((part) => /(?:^|\/)(?:claude|codex)(?:\.js)?$/.test(part));
     });
   } catch {

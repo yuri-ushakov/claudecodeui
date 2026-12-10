@@ -9,7 +9,7 @@ import { contextCompactionsDb, sessionsDb } from '@/modules/database/index.js';
 import type { AnyRecord, ContextUsageSample } from '@/shared/index.js';
 import { AppError, getOpenCodeDatabasePath } from '@/shared/utils.js';
 
-import { claudeBoundaryKey } from '../list/claude/claude-compaction.provider.js';
+import { claudeBoundaryKey, claudeCompaction } from '../list/claude/claude-compaction.provider.js';
 import { createCodexCompactionReader } from '../list/codex/codex-rollout-compaction.js';
 import { antigravityCompaction, getAntigravityTranscriptPath, isAntigravityCompactBoundary } from '../list/antigravity/antigravity-compaction.provider.js';
 
@@ -211,7 +211,7 @@ function afterNativeBoundary(sample: ContextUsageSample, boundary: AnyRecord): C
 /** Live, history and GET use the same ordered rollout window for occupancy and model identity. */
 function findCodexTokenUsage(
   fileContent: string, position?: Pick<ContextUsageSample, 'providerSessionId' | 'contextEpoch'> & { model?: string | null },
-): TokenUsageResult | null {
+) {
   let result: TokenUsageResult | null = null;
   let sample = position ? codexContextUsage(null, position, null) : undefined;
   let model: string | undefined;
@@ -271,8 +271,10 @@ function findCodexTokenUsage(
       waitingForSample = false;
     }
   }
-  if (!result && !sample) return null;
-  return { ...(result ?? emptyCodexTokenUsage()), ...(sample ? { contextUsage: sample } : {}) };
+  const usage = result || sample
+    ? { ...(result ?? emptyCodexTokenUsage()), ...(sample ? { contextUsage: sample } : {}) }
+    : null;
+  return { model, usage };
 }
 
 function emptyCodexTokenUsage(): TokenUsageResult {
@@ -469,19 +471,49 @@ export function createProviderTokenUsageService(
   dependencyOverrides: Partial<ProviderTokenUsageServiceDependencies> = {},
 ) {
   const dependencies = { ...defaultDependencies, ...dependencyOverrides };
+  const resolveCodexTranscriptPath = (nativeId: string) => findCodexSessionFile(
+    path.join(process.env.CODEX_HOME ?? path.join(dependencies.getHomeDirectory(), '.codex'), 'sessions'),
+    nativeId,
+    dependencies,
+  );
+
+  async function readCodexTokenUsage(
+    file: string, maxBytes: number, position?: Parameters<typeof findCodexTokenUsage>[1],
+  ): Promise<TokenUsageResult | null> {
+    let tail = await dependencies.readTextFileTail(file, maxBytes);
+    let parsed = findCodexTokenUsage(tail.content, position);
+    // A large tool response can push turn_context or the pre-boundary window out of the live tail.
+    if (!tail.isComplete && maxBytes < TOKEN_USAGE_TAIL_BYTES
+      && ((position?.model && !parsed.model) || (parsed.usage?.contextUsage?.state === 'stale'
+        && parsed.usage.contextUsage.window === null))) {
+      tail = await dependencies.readTextFileTail(file, TOKEN_USAGE_TAIL_BYTES);
+      parsed = findCodexTokenUsage(tail.content, position);
+    }
+    if (!tail.isComplete && ((position?.model && !parsed.model) || !parsed.usage)) {
+      parsed = findCodexTokenUsage(await dependencies.readTextFile(file), position);
+    }
+    return parsed.usage;
+  }
 
   return {
-    /** Codex turn completion can only adopt a recent snapshot from its current indexed rollout. */
+    /** The Codex compaction adapter resolves the rollout before the indexer records its path. */
+    resolveCodexTranscriptPath,
+    /** Runtime and compaction read occupancy from the current native segment, including unindexed transcripts. */
     async readCurrentCodexContextUsage(sessionId: string, nativeId: string, startedAt: number, model?: string): Promise<ContextUsageSample | null> {
       const session = dependencies.getSessionById(sessionId);
-      if (!session?.jsonl_path || session.provider_session_id !== nativeId) return null;
-      const tail = await dependencies.readTextFileTail(session.jsonl_path, 256 * 1024).catch(() => null);
-      if (!tail) return null;
+      if (!session || session.provider_session_id !== nativeId) return null;
       const position = { providerSessionId: nativeId, contextEpoch: dependencies.getContextEpoch(session.session_id) };
-      const sample = session.provider === 'claude'
-        ? summarizeClaudeTokenUsage(parseClaudeUsageEntries(tail.content), dependencies.getClaudeContextWindow(),
-          dependencies.getReportedClaudeContextWindow(nativeId), position).contextUsage
-        : findCodexTokenUsage(tail.content, { ...position, model })?.contextUsage;
+      let sample: ContextUsageSample | undefined;
+      if (session.provider === 'claude') {
+        const file = session.jsonl_path ?? (session.project_path
+          ? await claudeCompaction.transcriptPath(nativeId, session.project_path) : null);
+        const tail = file && await dependencies.readTextFileTail(file, 256 * 1024).catch(() => null);
+        if (tail) sample = summarizeClaudeTokenUsage(parseClaudeUsageEntries(tail.content), dependencies.getClaudeContextWindow(),
+          dependencies.getReportedClaudeContextWindow(nativeId), position).contextUsage;
+      } else if (session.provider === 'codex') {
+        const file = session.jsonl_path ?? await resolveCodexTranscriptPath(nativeId);
+        if (file) sample = (await readCodexTokenUsage(file, 256 * 1024, { ...position, model }).catch(() => null))?.contextUsage;
+      }
       return sample?.state === 'stale' || (sample?.sampledAt && Date.parse(sample.sampledAt) >= startedAt)
         ? sample : null;
     },
@@ -576,11 +608,7 @@ export function createProviderTokenUsageService(
         const indexedFilePath = session.jsonl_path && dependencies.fileExists(session.jsonl_path)
           ? session.jsonl_path
           : null;
-        const sessionFilePath = indexedFilePath ?? await findCodexSessionFile(
-          path.join(dependencies.getHomeDirectory(), '.codex', 'sessions'),
-          providerSessionId,
-          dependencies,
-        );
+        const sessionFilePath = indexedFilePath ?? await resolveCodexTranscriptPath(providerSessionId);
 
         if (!sessionFilePath) {
           throw new AppError(`Codex session file for "${sessionId}" was not found.`, {
@@ -589,16 +617,8 @@ export function createProviderTokenUsageService(
           });
         }
 
-        const tail = await dependencies.readTextFileTail(sessionFilePath, TOKEN_USAGE_TAIL_BYTES);
         const identity = includeContextUsage ? { ...position, providerSessionId, model: session.model } : undefined;
-        const tailUsage = findCodexTokenUsage(tail.content, identity);
-        if (tailUsage || tail.isComplete) {
-          return tailUsage ?? withUnknown(emptyCodexTokenUsage(), 'codex.rollout');
-        }
-
-        // A tail this large with no token_count row is pathological, but the
-        // whole file is still authoritative when it happens.
-        return findCodexTokenUsage(await dependencies.readTextFile(sessionFilePath), identity)
+        return await readCodexTokenUsage(sessionFilePath, TOKEN_USAGE_TAIL_BYTES, identity)
           ?? withUnknown(emptyCodexTokenUsage(), 'codex.rollout');
       }
 

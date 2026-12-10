@@ -357,9 +357,8 @@ function ChatInterface({
   // Session details report durable compaction state on selection and after a run settles.
   const [compactionDetails, setCompactionDetails] = useState<{ sessionId: string; value: SessionCompactionMetadata }>();
   const compactionSessionId = selectedSession?.id ?? currentSessionId;
-  const hasContextUsage = Boolean(tokenBudget?.contextUsage);
   useEffect(() => {
-    if (!compactionSessionId || !isActive || !hasContextUsage || isProcessing) return;
+    if (!compactionSessionId || !isActive) return;
     let active = true;
     void (async () => {
       try {
@@ -374,7 +373,7 @@ function ChatInterface({
       }
     })();
     return () => { active = false; };
-  }, [compactionSessionId, isActive, isProcessing, provider, hasContextUsage]);
+  }, [compactionSessionId, isActive, isProcessing, provider]);
 
   useChatRealtimeHandlers({
     isActive,

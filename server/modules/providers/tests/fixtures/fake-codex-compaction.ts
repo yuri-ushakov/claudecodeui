@@ -15,9 +15,17 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   if (method === 'initialize') {
     if (Object.keys(params.capabilities).length) throw new Error('Unexpected capability');
   } else if (method === 'thread/resume') {
-    result = { thread: { id: threadId, path: file, status: { type: 'idle' } } };
+    if (behavior === 'hold-resume') {
+      appendFileSync(effects, 'resume\n');
+      continue;
+    }
+    result = { thread: { id: threadId, path: behavior === 'mismatch' ? file + '.wrong' : file, status: { type: 'idle' } } };
   } else if (method === 'thread/compact/start') {
     appendFileSync(effects, 'compact\n');
+    if (behavior === 'hold-compact') {
+      send({ id, result });
+      continue;
+    }
     const turn = { id: 'compact-turn', status: 'completed' };
     notify('turn/started', { threadId, turn });
     write('compacted', { message: 'summary' });
@@ -42,6 +50,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     const cwd = params.cwds?.[0] ?? process.env.CLOUDCLI_TEST_ROOT;
     result = { data: [{ cwd, errors: [], warnings: [], hooks: [
       ['preCompact', '^auto$', null], ['sessionStart', '^compact$', 0],
+      ['sessionStart', behavior === 'competing-hook' ? '^compact|startup$' : '^startup$', null],
     ].map(([eventName, matcher, additionalContextLimit]) => ({
       eventName, matcher, additionalContextLimit, enabled: true,
       source: 'project', sourcePath: cwd + '/.codex/hooks.json', handlerType: 'command',
