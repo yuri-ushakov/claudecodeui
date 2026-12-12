@@ -183,6 +183,13 @@ async function withConversation(
 
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 25); });
 
+// The SDK can start later than one timer tick under load. Wait for the
+// scripted CLI to consume the prompt before it can send any replies.
+async function waitFor(ready: () => boolean): Promise<void> {
+  for (let attempt = 0; !ready() && attempt < 200; attempt += 1) await settle();
+  assert.ok(ready(), 'scripted Claude process did not reach the expected state');
+}
+
 const init = () => ({ type: 'system', subtype: 'init', session_id: NATIVE_ID });
 const say = (text: string) => ({
   type: 'assistant', session_id: NATIVE_ID, parent_tool_use_id: null,
@@ -224,7 +231,7 @@ test('a turn from another writer is served by the same process, and its events g
   await withConversation('app-held-writers', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(say('first answer'));
     script.emit(result());
@@ -238,7 +245,7 @@ test('a turn from another writer is served by the same process, and its events g
     // new run, a new writer.
     const tablet = createWriter();
     const second = turn(tablet, 'and now?');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     script.emit(say('second answer'));
     script.emit(result());
     await second;
@@ -251,10 +258,34 @@ test('a turn from another writer is served by the same process, and its events g
   });
 });
 
+test('editing the first prompt replaces the held process and reports the new native session', async () => {
+  await withConversation('app-held-edit', async ({ script, turn, context }) => {
+    const first = turn(createWriter());
+    await waitFor(() => script.stdin.length === 1);
+    script.emit(init());
+    script.emit(result());
+    await first;
+
+    context.resolveProviderSessionId = () => NATIVE_ID;
+    const reported: string[] = [];
+    const writer = { ...createWriter(), setSessionId: (id: string) => reported.push(id) };
+    const edited = turn(writer, 'new first prompt', { resumeFromScratch: true });
+    await waitFor(() => script.starts() === 2 && script.stdin.length === 1);
+    assert.equal(script.process(0).released(), true);
+    assert.equal(script.options().resume, undefined);
+    script.emit({ ...init(), session_id: 'native-after-edit' });
+    script.emit({ ...result(), session_id: 'native-after-edit' });
+    await edited;
+    assert.deepEqual(reported, ['native-after-edit']);
+    assert.equal(kinds(writer).filter((kind) => kind === 'complete').length, 1);
+    assert.equal(script.released(), false);
+  });
+});
+
 test('clearing context releases an idle process and starts the next turn without a resume', async () => {
   await withConversation('app-held-clear-context', async ({ script, turn, sessionId }) => {
     const first = turn(createWriter());
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(result());
     await first;
@@ -267,7 +298,7 @@ test('clearing context releases an idle process and starts the next turn without
     assert.equal(oldProcess.released(), true);
 
     const second = turn(createWriter());
-    await settle();
+    await waitFor(() => script.starts() >= 2 && script.stdin.length === 1);
     assert.equal(script.starts(), 2);
     assert.equal(script.options().resume, undefined);
     script.emit(init());
@@ -280,7 +311,7 @@ test('a permission request raised in a later turn reaches that turn\'s writer', 
   await withConversation('app-held-permissions', async ({ script, turn }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(result());
     await first;
@@ -288,7 +319,7 @@ test('a permission request raised in a later turn reaches that turn\'s writer', 
     // `canUseTool` was built for the first turn, around the first writer.
     const tablet = createWriter();
     const second = turn(tablet, 'run it');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     const canUseTool = script.options().canUseTool as (
       toolName: string, input: unknown, context: unknown,
     ) => Promise<{ behavior: string }>;
@@ -310,7 +341,7 @@ test('background work started in one turn outlives the next and reports through 
   await withConversation('app-held-background', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(toolUse('toolu_agent', 'Agent', { prompt: 'work for a while', run_in_background: true }));
     script.emit(taskStarted('a1', 'toolu_agent', 'local_agent'));
@@ -324,7 +355,7 @@ test('background work started in one turn outlives the next and reports through 
     // The next message goes into the same process; the agent is untouched.
     const tablet = createWriter();
     const second = turn(tablet, 'how is it going?');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     script.emit(say('still running'));
     script.emit(result());
     await second;
@@ -364,7 +395,7 @@ test('with the option off, every turn is its own process as before', async () =>
   };
   try {
     const first = queryClaudeSDK('hello', { sessionId: 'app-oneshot', cwd }, createWriter() as never, context);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(result());
     await settle();
@@ -381,7 +412,7 @@ test('a turn the held process cannot serve ends it for good and gets a working p
   await withConversation('app-held-replaced', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(toolUse('toolu_agent', 'Agent', { prompt: 'work for a while', run_in_background: true }));
     script.emit(taskStarted('a1', 'toolu_agent', 'local_agent'));
@@ -396,7 +427,7 @@ test('a turn the held process cannot serve ends it for good and gets a working p
     const otherCwd = await mkdtemp(path.join(os.tmpdir(), 'claude-runtime-held-other-'));
     try {
       const second = turn(tablet, 'from elsewhere', { cwd: otherCwd });
-      await settle();
+      await waitFor(() => script.starts() >= 2 && script.stdin.length === 1);
 
       assert.equal(script.starts(), 2, 'a second process was started');
       assert.equal(old.released(), true, 'the old process had its stdin ended');
@@ -446,7 +477,7 @@ test('a notification the resumed CLI settles by itself does not end the turn or 
   await withConversation('app-oneshot-orphan', async ({ script, turn }) => {
     const station = createWriter();
     const running = turn(station, 'carry on', { toolsSettings: { keepSessionAlive: false } });
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
 
     script.emit(taskNotification('orphan', 'toolu_old', 'failed'));
     script.emit(init());
@@ -483,7 +514,7 @@ test('the same notification on a held process leaves the turn being served', asy
   await withConversation('app-held-orphan', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
 
     script.emit(taskNotification('orphan', 'toolu_old', 'failed'));
     script.emit(init());
@@ -509,7 +540,7 @@ test('a held process let go when the switch is turned off leaves the next one-sh
   await withConversation('app-held-then-oneshot', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(toolUse('toolu_agent', 'Agent', { prompt: 'work for a while', run_in_background: true }));
     script.emit(taskStarted('a1', 'toolu_agent', 'local_agent'));
@@ -521,7 +552,7 @@ test('a held process let go when the switch is turned off leaves the next one-sh
 
     const tablet = createWriter();
     const second = turn(tablet, 'switch is off now', { toolsSettings: { keepSessionAlive: false } });
-    await settle();
+    await waitFor(() => script.starts() >= 2 && script.stdin.length === 1);
 
     assert.equal(script.starts(), 2, 'a one-shot process was started');
     assert.equal(getHeldSession(sessionId), null, 'nothing is held any more');
@@ -556,7 +587,7 @@ test('a changed allowed-tool list is applied to the held process instead of cost
   await withConversation('app-held-allowed', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station, 'hello', { toolsSettings: { allowedTools: ['Bash(git:*)'] } });
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(result());
     await first;
@@ -564,7 +595,7 @@ test('a changed allowed-tool list is applied to the held process instead of cost
     // The user remembered a rule (or another device already had it).
     const tablet = createWriter();
     const second = turn(tablet, 'again', { toolsSettings: { allowedTools: ['Bash(git:*)', 'Bash(ls:*)'] } });
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
 
     assert.equal(script.starts(), 1, 'same process');
     assert.deepEqual(script.options().allowedTools, ['Bash(git:*)', 'Bash(ls:*)'], 'the list the callback reads was updated');
@@ -575,7 +606,7 @@ test('a changed allowed-tool list is applied to the held process instead of cost
     // A changed disallowed list is different: the CLI enforces it from
     // startup, so it does need a new process.
     const third = turn(tablet, 'once more', { toolsSettings: { disallowedTools: ['Write'] } });
-    await settle();
+    await waitFor(() => script.starts() >= 2 && script.stdin.length === 1);
     assert.equal(script.starts(), 2, 'a disallowed-tool change starts a new process');
     script.emit(result());
     await third;
@@ -586,7 +617,7 @@ test('Stop on a held process interrupts the turn and keeps the process with its 
   await withConversation('app-held-stop', async ({ script, turn, sessionId }) => {
     const station = createWriter();
     const first = turn(station);
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     script.emit(toolUse('toolu_agent', 'Agent', { prompt: 'work for a while', run_in_background: true }));
     script.emit(taskStarted('a1', 'toolu_agent', 'local_agent'));
@@ -597,7 +628,7 @@ test('Stop on a held process interrupts the turn and keeps the process with its 
 
     // A second turn is in flight when the user presses Stop.
     const second = turn(station, 'and now this');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     script.emit(say('working on it'));
     assert.equal(await abortClaudeSDKSession(sessionId), true);
     await second;
@@ -613,7 +644,7 @@ test('Stop on a held process interrupts the turn and keeps the process with its 
 
     // The next turn is served by the same process.
     const third = turn(station, 'carry on');
-    await settle();
+    await waitFor(() => script.stdin.length === 3);
     script.emit(say('carrying on'));
     script.emit(result());
     await third;
@@ -628,7 +659,7 @@ test('hq: held steering waits for unread messages and the next writer reuses the
     const station = createWriter();
     let finished = false;
     const first = turn(station).then(() => { finished = true; });
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     await settle();
     const messageId = '0b5c3f8e-6d1a-4c2b-9e7f-1a2b3c4d5e6f';
@@ -653,7 +684,7 @@ test('hq: held steering waits for unread messages and the next writer reuses the
 
     const tablet = createWriter();
     const second = turn(tablet, 'next turn');
-    await settle();
+    await waitFor(() => script.stdin.length === 3);
     const secondId = '9a9a9a9a-0000-4000-8000-000000000000';
     assert.equal(await steerClaudeSDKSession(sessionId, 'also this', { messageId: secondId }), true);
     script.emit({ type: 'user', session_id: NATIVE_ID, isReplay: true, uuid: secondId,
@@ -670,7 +701,7 @@ test('hq: held steering waits for unread messages and the next writer reuses the
 test('hq: a native side question across held turns never releases the conversation process', { timeout: 5000 }, async () => {
   await withConversation('app-held-native-question', async ({ script, turn, sessionId, cwd, context }) => {
     const first = turn(createWriter());
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     script.emit(init());
     await settle();
     let answer!: (value: unknown) => void;
@@ -685,7 +716,7 @@ test('hq: a native side question across held turns never releases the conversati
     await first;
     assert.equal(script.released(), false, 'turn completion leaves held stdin open');
     const second = turn(createWriter(), 'next turn');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     answer({ response: 'native answer', synthetic: false });
     assert.equal((await question).status, 'done');
     assert.deepEqual(deltas, ['native answer']);
@@ -702,7 +733,7 @@ test('hq: held MCP elicitation follows chat and unattended API turns in both dir
   await withConversation('app-held-elicitation', async ({ script, turn }) => {
     const apiWriter = createWriter();
     const first = turn(apiWriter, 'API turn', { unattended: true });
-    await settle();
+    await waitFor(() => script.stdin.length === 1);
     const onElicitation = script.options().onElicitation;
     const request = { serverName: 'test-server', message: 'Choose a target', mode: 'form' };
     const elicitationOptions = { signal: new AbortController().signal };
@@ -714,7 +745,7 @@ test('hq: held MCP elicitation follows chat and unattended API turns in both dir
 
     const chatWriter = createWriter();
     const second = turn(chatWriter, 'chat turn');
-    await settle();
+    await waitFor(() => script.stdin.length === 2);
     const pending = onElicitation(request, elicitationOptions);
     await settle();
     const approval = chatWriter.received.find((message) => message.kind === 'permission_request');
@@ -726,7 +757,7 @@ test('hq: held MCP elicitation follows chat and unattended API turns in both dir
 
     const lastWriter = createWriter();
     const third = turn(lastWriter, 'API turn again', { unattended: true });
-    await settle();
+    await waitFor(() => script.stdin.length === 3);
     assert.deepEqual(await onElicitation(request, elicitationOptions), { action: 'decline' });
     assert.equal(kinds(lastWriter).includes('permission_request'), false);
     script.emit(result());
@@ -740,7 +771,7 @@ test('managed Claude compact uses the retained SDK process and requires a bounda
   await withConversation('app-managed-claude', async ({ script, turn, sessionId, cwd, context }) => {
     context.resolveProviderSessionId = () => NATIVE_ID;
     const first = turn(createWriter());
-    for (let attempt = 0; script.starts() === 0 && attempt < 200; attempt += 1) await settle();
+    await waitFor(() => script.stdin.length === 1);
     assert.equal(script.starts(), 1);
     script.emit(init());
     script.emit(say('first answer'));
@@ -769,7 +800,7 @@ test('managed Claude compact uses the retained SDK process and requires a bounda
         operation, new AbortController().signal, createWriter(), () => {},
         async (value) => { observations.push(value); },
       );
-      for (let attempt = 0; script.stdin.length < 2 && attempt < 200; attempt += 1) await settle();
+      await waitFor(() => script.stdin.length === 2);
       assert.equal(script.starts(), 1);
       assert.match(JSON.stringify(script.stdin.at(-1)), /\/compact keep the plan/);
       script.emit({ ...hook, subtype: 'hook_started' });
@@ -821,10 +852,6 @@ for (const action of ['resolve', 'clear', 'switch']) {
           queryClaudeSDK(command, options, writer, context);
         t.mock.method(providerRuntimeService, 'run', run);
 
-        const waitFor = async (ready: () => boolean) => {
-          for (let attempt = 0; !ready() && attempt < 200; attempt += 1) await settle();
-          assert.ok(ready());
-        };
         const first = turn(createWriter());
         await waitFor(() => script.stdin.length === 1);
         script.emit(init());

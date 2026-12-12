@@ -48,6 +48,22 @@ import type {
  */
 export const IS_PLATFORM = process.env.VITE_IS_PLATFORM === 'true';
 
+/**
+ * The Claude CLI's user settings file. The CLI reads it from
+ * `CLAUDE_CONFIG_DIR` when that holds an absolute path, and from `~/.claude`
+ * otherwise. The server forwards its whole environment to every CLI it
+ * spawns, and the same override applies here. Used by the Claude settings
+ * permissions service and the Claude auth adapter, which both read the file
+ * the CLI reads. Evaluated on each call: tests change the environment.
+ */
+export const resolveClaudeUserSettingsPath = (): string => {
+  const configDirectory = process.env.CLAUDE_CONFIG_DIR?.trim();
+  const baseDirectory = configDirectory && path.isAbsolute(configDirectory)
+    ? configDirectory
+    : path.join(os.homedir(), '.claude');
+  return path.join(baseDirectory, 'settings.json');
+};
+
 // ---------------------------
 //----------------- SECRET COMPARISON UTILITIES ------------
 /**
@@ -1854,3 +1870,25 @@ export function compactionPostStatus(operation: ContextCompaction): string {
   return operation.postPayload ? 'ready' : operation.boundary ? 'pending' : 'waiting';
 }
 // ---------------------------
+
+//----------------- AMAZON BEDROCK LABELS ------------
+/**
+ * Names the geography an Amazon Bedrock inference profile routes within, for a
+ * model label: `us.anthropic.claude-fable-5-2` with vendor `anthropic` gives
+ * `US`, and `global.openai.gpt-6-sol` with vendor `openai` gives `Global`. The
+ * geography is the part of the id ahead of the vendor. An id that starts with
+ * the vendor, such as the Mantle model id `openai.gpt-6-sol`, has none and
+ * gives null.
+ *
+ * Used by the Claude and Codex model adapters. Bedrock lists a `us.` and a
+ * `global.` profile of one model, and the two rows need different labels.
+ */
+export const formatBedrockGeography = (profileId: string, vendor: string): string | null => {
+  const vendorIndex = profileId.indexOf(`.${vendor}.`);
+  if (vendorIndex <= 0) {
+    return null;
+  }
+
+  const geography = profileId.slice(0, vendorIndex);
+  return geography === 'global' ? 'Global' : geography.toUpperCase();
+};

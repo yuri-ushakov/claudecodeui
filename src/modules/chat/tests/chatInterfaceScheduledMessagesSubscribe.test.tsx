@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 
-import { render, waitFor } from '@testing-library/react';
+import { act, render, waitFor } from '@testing-library/react';
 import { test, vi } from 'vitest';
 
 import '@/modules/i18n';
 import { api } from '@/shared/api';
-import type { Project, ProjectSession, ServerEvent } from '@/shared/types';
+import type { LLMProvider, Project, ProjectSession, ServerEvent } from '@/shared/types';
 
 /**
  * The scheduled-message banner follows the server's `scheduled_messages_changed`
@@ -19,11 +19,14 @@ import type { Project, ProjectSession, ServerEvent } from '@/shared/types';
 const harness = vi.hoisted(() => ({
   sessionId: 'session-a',
   isProcessing: false,
+  schedule: vi.fn(async () => true),
+  onSwitch: undefined as ((provider: LLMProvider, model: string) => Promise<void>) | undefined,
+  onSchedule: undefined as ((date: Date) => Promise<void>) | undefined,
   // The websocket context's own function; ChatInterface must pass this one on, not a stand-in.
   subscribe: (_listener: (event: ServerEvent) => void) => () => {},
   useScheduledMessages: vi.fn((_sessionId: string | null, _subscribe?: unknown) => ({
     scheduledMessages: [],
-    schedule: async () => null,
+    schedule: harness.schedule,
     cancel: async () => false,
   })),
 }));
@@ -31,6 +34,7 @@ const harness = vi.hoisted(() => ({
 vi.mock('@/modules/chat/composer/useScheduledMessages', () => ({
   useScheduledMessages: harness.useScheduledMessages,
 }));
+vi.mock('@/shared/selectedProvider', () => ({ writeSelectedProvider: vi.fn() }));
 vi.mock('@/shared/context/WebSocketContext', () => ({
   useWebSocket: () => ({ subscribe: harness.subscribe }),
 }));
@@ -48,25 +52,36 @@ vi.mock('@/modules/task-master', () => ({
 }));
 vi.mock('@/modules/command-palette', () => ({ usePaletteOpsRegister: () => {} }));
 vi.mock('@/modules/chat/hooks/useChatProviderState', () => ({
-  useChatProviderState: () => ({ provider: 'claude', pendingPermissionRequests: [] }),
+  useChatProviderState: () => ({ provider: 'claude', setProvider: () => {}, pendingPermissionRequests: [] }),
 }));
 vi.mock('@/modules/chat/hooks/useChatSessionState', () => ({
   useChatSessionState: () => ({
     chatMessages: [],
     currentSessionId: harness.sessionId,
     isProcessing: harness.isProcessing,
+    setTokenBudget: () => {},
     setCurrentSessionId: () => {},
     requestLatestMessages: async () => {},
   }),
 }));
 vi.mock('@/modules/chat/hooks/useChatRealtimeHandlers', () => ({ useChatRealtimeHandlers: () => {} }));
 vi.mock('@/modules/chat/hooks/useChatComposerState', () => ({
-  useChatComposerState: () => ({ input: '', setInput: () => {}, textareaRef: { current: null } }),
+  useChatComposerState: () => ({ input: 'for the routed chat', setInput: () => {}, textareaRef: { current: null },
+    submitDraftAction: (action: (text: string) => Promise<boolean>) => action('for the routed chat'),
+  }),
 }));
 vi.mock('@/modules/chat/hooks/useSessionStore', () => ({ useSessionStore: () => ({}) }));
 vi.mock('@/modules/chat/transcript/ChatMessagesPane', () => ({ default: () => null }));
 vi.mock('@/modules/chat/composer/ChatComposer', () => ({
-  default: ({ compaction }: { compaction?: { operation?: { phase: string } } }) => <span>{compaction?.operation?.phase}</span>,
+  default: ({ compaction, onScheduleMessage, onSwitchProvider }: {
+    compaction?: { operation?: { phase: string } };
+    onSwitchProvider: typeof harness.onSwitch;
+    onScheduleMessage: (date: Date) => Promise<void>;
+  }) => {
+    harness.onSwitch = onSwitchProvider;
+    harness.onSchedule = onScheduleMessage;
+    return <span>{compaction?.operation?.phase}</span>;
+  },
 }));
 vi.mock('@/modules/chat/modals/CommandResultModal', () => ({ default: () => null }));
 
@@ -121,5 +136,39 @@ test('ChatInterface loads post status for a processing session and refreshes whe
     view.unmount();
     harness.isProcessing = false;
     details.mockRestore();
+  }
+});
+
+test('scheduling during a route switch cannot use the previous chat', async () => {
+  harness.schedule.mockClear();
+  const { rerender } = render(<ChatInterface isActive selectedProject={project}
+    selectedSession={session} routeSessionId="session-b" ws={null} sendMessage={() => {}} />);
+  assert.equal(harness.useScheduledMessages.mock.calls.at(-1)?.[0], null);
+  await act(async () => { await harness.onSchedule!(new Date('2030-01-01')); });
+  assert.equal(harness.schedule.mock.calls.length, 0);
+  rerender(<ChatInterface isActive selectedProject={project}
+    selectedSession={{ ...session, id: 'session-b' }} routeSessionId="session-b" ws={null} sendMessage={() => {}} />);
+  await act(async () => { await harness.onSchedule!(new Date('2030-01-01')); });
+  assert.equal(harness.schedule.mock.calls.length, 1);
+  assert.equal(harness.useScheduledMessages.mock.calls.at(-1)?.[0], 'session-b');
+});
+
+test('switching provider waits for the routed session and targets its id', async () => {
+  const switchProvider = vi.spyOn(api, 'switchSessionProvider').mockImplementation(async () => new Response('{}'));
+  const chat = (selectedSession: ProjectSession) => (
+    <ChatInterface isActive selectedProject={project} selectedSession={selectedSession}
+      routeSessionId="session-b" ws={null} sendMessage={() => {}} />
+  );
+  const view = render(chat(session));
+  try {
+    await act(async () => { await harness.onSwitch?.('codex', 'gpt-6.1-sol'); });
+    assert.equal(switchProvider.mock.calls.length, 0);
+    view.rerender(chat({ ...session, id: 'session-b' }));
+    await act(async () => { await harness.onSwitch!('codex', 'gpt-6.1-sol'); });
+    assert.deepEqual(switchProvider.mock.calls, [['session-b', { provider: 'codex', model: 'gpt-6.1-sol' }]]);
+  } finally {
+    view.unmount();
+    switchProvider.mockRestore();
+    localStorage.removeItem('permissionMode-session-b');
   }
 });

@@ -74,6 +74,17 @@ type UseChatComposerStateArgs = {
    * /session/:id and records it as the current session.
    */
   onSessionEstablished?: (sessionId: string, context: SessionEstablishedContext) => void;
+  /**
+   * The session id the route names, when there is one.
+   *
+   * A `/session/<id>` URL is the user saying which conversation this is. Until
+   * that id is resolved into `selectedSession`, the composer has no session to
+   * send to, and treating that gap as "brand-new chat" allocated a second
+   * session and sent the same message into it, leaving the conversation the
+   * user was looking at untouched (two sessions, one task). Sending is refused
+   * while the route names a session this view has not bound yet.
+   */
+  routeSessionId?: string | null;
   onFileOpen?: (filePath: string, diffInfo?: unknown) => void;
   onShowSettings?: () => void;
   /** Runs the `/clear` command: clears the open session's context. */
@@ -282,6 +293,7 @@ export function useChatComposerState({
   addMessage,
   setIsUserScrolledUp,
   setPendingPermissionRequests,
+  routeSessionId = null,
 }: UseChatComposerStateArgs) {
   const { t } = useTranslation('chat');
   // The composer text together with the chat scope it belongs to. They are one
@@ -307,7 +319,7 @@ export function useChatComposerState({
     if (typeof window === 'undefined') {
       return { scope: null, value: '' };
     }
-    const initialScope = selectedSession?.id || currentSessionId
+    const initialScope = routeSessionId || selectedSession?.id || currentSessionId
       || (selectedProject ? `project:${selectedProject.projectId}` : null);
     return {
       scope: initialScope,
@@ -353,9 +365,14 @@ export function useChatComposerState({
   // The chat scope a draft belongs to: the open session, or the project for a
   // chat that has not been sent yet and so has no session id. Drafts used to be
   // keyed by project alone, so every session in a project shared one draft.
-  const draftScope = sessionKey ?? (selectedProjectId ? `project:${selectedProjectId}` : null);
+  const draftScope = routeSessionId ?? sessionKey ?? (selectedProjectId ? `project:${selectedProjectId}` : null);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
+  // Edits made while a submit is in progress are counted per draft scope.
+  const inputRevisionRef = useRef(new Map<string | null, number>());
+  const readInputRevision = useCallback((scope = draftScopeRef.current) => inputRevisionRef.current.get(scope) ?? 0, []);
+  const commandTargetRef = useRef({ routeSessionId, boundSessionId: sessionKey });
+  commandTargetRef.current = { routeSessionId, boundSessionId: sessionKey };
   // Composition is tracked on `window` in the capture phase rather than on the textarea, so a
   // composition that starts in one field and ends after focus moves still closes cleanly.
   const isComposingRef = useRef(false);
@@ -385,11 +402,29 @@ export function useChatComposerState({
   }, []);
 
   const setInput = useCallback<Dispatch<SetStateAction<string>>>((next) => {
+    const scope = draftScopeRef.current;
+    inputRevisionRef.current.set(scope, readInputRevision(scope) + 1);
+    if (typeof next === 'string') inputValueRef.current = next;
     setInputState((previous) => ({
-      scope: draftScopeRef.current,
+      scope,
       value: typeof next === 'function' ? next(previous.value) : next,
     }));
-  }, []);
+  }, [readInputRevision]);
+  const submitDraftAction = useCallback(async (action: (text: string) => Promise<boolean>) => {
+    const scope = draftScopeRef.current;
+    const revision = readInputRevision();
+    const text = inputValueRef.current;
+    if (!text.trim() || !(await action(text.trim()))) return;
+
+    if (draftScopeRef.current !== scope) {
+      if (scope && readInputRevision(scope) === revision && readDraftText(scope) === text) writeDraftText(scope, '');
+      return;
+    }
+    if (readInputRevision() === revision && inputValueRef.current === text) {
+      if (scope) writeDraftText(scope, '');
+      setInput('');
+    }
+  }, [readInputRevision, setInput]);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
 
@@ -427,6 +462,26 @@ export function useChatComposerState({
   // renders: a refusal can follow an acceptance before React re-renders.
   // Written only through `updatePendingSteers` below, with the state.
   const pendingSteersRef = useRef(pendingSteers);
+
+  // The route names a conversation this view has not bound yet, or names one
+  // while the view still holds another. Shared by normal submits, `/btw`, the
+  // send menu's side-question row, and Alt+Enter so no path can deliver into
+  // the wrong conversation or lose what the user typed once the route binds.
+  const refuseUnresolvedRouteSession = useCallback(
+    (): boolean => {
+      const { routeSessionId, boundSessionId } = commandTargetRef.current;
+      if (!routeSessionId || boundSessionId === routeSessionId) {
+        return false;
+      }
+      addMessage({
+        type: 'error',
+        content: t('input.routeSessionUnresolved'),
+        timestamp: new Date(),
+      });
+      return true;
+    },
+    [addMessage, t],
+  );
 
   const handleBuiltInCommand = useCallback(
     (result: CommandExecutionResult) => {
@@ -500,7 +555,10 @@ export function useChatComposerState({
     setCommandModalPayload(null);
   }, []);
 
-  const handleCustomCommand = useCallback(async (result: CommandExecutionResult) => {
+  const handleCustomCommand = useCallback(async (
+    result: CommandExecutionResult,
+    isCurrentTarget: () => boolean,
+  ) => {
     const { content, hasBashCommands } = result;
 
     if (hasBashCommands) {
@@ -524,7 +582,7 @@ export function useChatComposerState({
     // Defer submit to next tick so the command text is reflected in UI before dispatching.
     // The expanded body is the message itself: it skips slash-command interception.
     setTimeout(() => {
-      if (handleSubmitRef.current) {
+      if (isCurrentTarget() && inputValueRef.current === commandContent && handleSubmitRef.current) {
         handleSubmitRef.current(createFakeSubmitEvent(), undefined, { skipCommandInterception: true });
       }
     }, 0);
@@ -573,12 +631,17 @@ export function useChatComposerState({
 
   const executeCommand = useCallback(
     async (command: SlashCommand, rawInput?: string, options?: { preserveInput?: boolean }) => {
-      if (!command || !selectedProject) {
+      const effectiveInput = rawInput ?? input;
+      if (!command || !selectedProject || refuseUnresolvedRouteSession()) {
         return;
       }
+      const scope = draftScopeRef.current;
+      const originalInput = inputValueRef.current;
+      const route = commandTargetRef.current.routeSessionId;
+      const isCurrentTarget = () => draftScopeRef.current === scope
+        && commandTargetRef.current.routeSessionId === route;
 
       try {
-        const effectiveInput = rawInput ?? input;
         // Everything typed after the command name is its argument text, line
         // breaks included (`[\s\S]`, unlike `.`), trimmed as the Claude Code CLI
         // does. `$ARGUMENTS` gets it verbatim; `$1`, `$2`, … get its tokens.
@@ -629,6 +692,13 @@ export function useChatComposerState({
         }
 
         const result = (await response.json()) as CommandExecutionResult;
+        if (!isCurrentTarget()) {
+          if (scope && result.type === 'custom') {
+            const saved = readDraftText(scope);
+            if (!saved || saved === originalInput) writeDraftText(scope, result.content || '');
+          }
+          return;
+        }
         if (result.type === 'builtin') {
           handleBuiltInCommand(result);
           if (!options?.preserveInput) {
@@ -636,7 +706,7 @@ export function useChatComposerState({
             inputValueRef.current = '';
           }
         } else if (result.type === 'custom') {
-          await handleCustomCommand(result);
+          await handleCustomCommand(result, isCurrentTarget);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown error';
@@ -656,6 +726,7 @@ export function useChatComposerState({
       requestCompact,
       input,
       provider,
+      refuseUnresolvedRouteSession,
       selectedProject,
       selectedSession?.id,
       addMessage,
@@ -924,6 +995,9 @@ export function useChatComposerState({
   // each needing its own copy of the check.
   const askSideQuestionAndClear = useCallback(
     (sessionId: string | null, text: string, scope?: string | null) => {
+      if (refuseUnresolvedRouteSession()) {
+        return;
+      }
       if (!supportsSideQuestions) {
         addMessage({
           type: 'error',
@@ -944,7 +1018,7 @@ export function useChatComposerState({
         clearComposerAfterSideQuestion(text, scope);
       }
     },
-    [addMessage, askSideQuestion, clearComposerAfterSideQuestion, currentProviderModel, isConnected, supportsSideQuestions, t],
+    [addMessage, askSideQuestion, clearComposerAfterSideQuestion, currentProviderModel, isConnected, refuseUnresolvedRouteSession, supportsSideQuestions, t],
   );
 
   // Persist a message to send "when this finishes" and show it as the queued
@@ -968,15 +1042,21 @@ export function useChatComposerState({
   // steered message refused because its turn had ended — so whatever the user
   // has typed since stays where it is.
   const queueMessage = useCallback(
-    async (durableDraft: QueuedDraft, queuedSessionKey: string | null, { fromComposer = true } = {}) => {
-      const queuedFromOpenComposer = fromComposer
-        && (!queuedSessionKey || sessionKeyRef.current === queuedSessionKey);
+    async (durableDraft: QueuedDraft, queuedSessionKey: string | null, {
+      fromComposer = true,
+      submittedScope = fromComposer ? draftScopeRef.current : queuedSessionKey,
+      submittedRevision = readInputRevision(submittedScope),
+    }: { fromComposer?: boolean; submittedScope?: string | null; submittedRevision?: number } = {}) => {
+      const queuedFromOpenComposer = fromComposer && draftScopeRef.current === submittedScope;
+      let clearedSubmittedText = false;
       // Attachments are not kept per chat: the queued ones leave even when another chat is
       // open now, or a send from there would take them along.
       if (fromComposer) {
         setAttachedFiles((files) => files.filter((file) => !durableDraft.attachments.includes(file)));
       }
-      if (queuedFromOpenComposer) {
+      if (queuedFromOpenComposer && readInputRevision(submittedScope) === submittedRevision
+        && inputValueRef.current === durableDraft.content) {
+        clearedSubmittedText = true;
         setInput('');
         inputValueRef.current = '';
         setAttachmentRejections([]);
@@ -988,11 +1068,13 @@ export function useChatComposerState({
         if (draftScopeRef.current) {
           writeDraftText(draftScopeRef.current, '');
         }
-      } else if (fromComposer && queuedSessionKey && readDraftText(queuedSessionKey) === durableDraft.content) {
-        // The user changed sessions during the upload. The composer they left
-        // still holds the text as its draft: clear it, or going back and
-        // pressing Enter would queue the same message a second time.
-        writeDraftText(queuedSessionKey, '');
+      } else if (fromComposer && !queuedFromOpenComposer && submittedScope
+        && readInputRevision(submittedScope) === submittedRevision
+        && readDraftText(submittedScope) === durableDraft.content) {
+        // The route can change during an upload before the bound session does, so
+        // only the draft that was submitted is cleared.
+        clearedSubmittedText = true;
+        writeDraftText(submittedScope, '');
       }
 
       let queuedCard = durableDraft;
@@ -1026,19 +1108,21 @@ export function useChatComposerState({
           const withTypedSince = (typedSince: string) => (
             [durableDraft.content, typedSince].filter((part) => part.trim()).join('\n\n')
           );
-          if (sessionKeyRef.current === queuedSessionKey) {
-            const restored = withTypedSince(inputValueRef.current);
+          if (draftScopeRef.current === submittedScope) {
+            const restored = clearedSubmittedText || !fromComposer
+              ? withTypedSince(inputValueRef.current) : inputValueRef.current;
             setInput(restored);
             inputValueRef.current = restored;
             // The message's files come back with it, also after a switch away and back
             // and for a refused steer: all were taken from this composer.
-            setAttachedFiles((current) => [...durableDraft.attachments, ...current]);
+            setAttachedFiles((files) => [...durableDraft.attachments, ...files]);
             if (draftScopeRef.current) {
               writeDraftText(draftScopeRef.current, restored);
             }
           } else {
-            // Browser files cannot follow it into a composer that is not open.
-            writeDraftText(queuedSessionKey, withTypedSince(readDraftText(queuedSessionKey)));
+            if (submittedScope && (clearedSubmittedText || !fromComposer)) {
+              writeDraftText(submittedScope, withTypedSince(readDraftText(submittedScope)));
+            }
           }
           return;
         }
@@ -1067,7 +1151,7 @@ export function useChatComposerState({
           : queuedCard.attachments,
       }));
     },
-    [addMessage, recordSentMessage, resetCommandMenuState, setInput, t],
+    [addMessage, readInputRevision, recordSentMessage, resetCommandMenuState, setInput, t],
   );
 
   // Every change to the pending steers goes through here so the ref the
@@ -1083,7 +1167,7 @@ export function useChatComposerState({
   // composer at once, as a sent message does, and waits as a card until the
   // agent reads it. Attachments must already be uploaded.
   const steerIntoRunningTurn = useCallback(
-    (message: { content: string; attachments: File[]; uploadedAttachments: unknown[] }, steerSessionKey: string) => {
+    (message: { content: string; attachments: File[]; uploadedAttachments: unknown[] }, steerSessionKey: string, submittedScope: string | null, submittedRevision: number) => {
       const messageId = createSteerMessageId();
       updatePendingSteers((current) => [...current, {
         messageId,
@@ -1104,7 +1188,8 @@ export function useChatComposerState({
       // Attachments are not kept per chat: the steered ones leave even when another chat is open now.
       setAttachedFiles((files) => files.filter((file) => !message.attachments.includes(file)));
 
-      if (sessionKeyRef.current === steerSessionKey) {
+      if (draftScopeRef.current === submittedScope && readInputRevision(submittedScope) === submittedRevision
+        && inputValueRef.current === message.content) {
         setInput('');
         inputValueRef.current = '';
         setAttachmentRejections([]);
@@ -1116,13 +1201,12 @@ export function useChatComposerState({
         if (draftScopeRef.current) {
           writeDraftText(draftScopeRef.current, '');
         }
-      } else if (readDraftText(steerSessionKey) === message.content) {
-        // The user changed sessions during the upload; the composer they left
-        // must not still hold the message as its draft.
-        writeDraftText(steerSessionKey, '');
+      } else if (draftScopeRef.current !== submittedScope && submittedScope
+        && readInputRevision(submittedScope) === submittedRevision && readDraftText(submittedScope) === message.content) {
+        writeDraftText(submittedScope, '');
       }
     },
-    [recordSentMessage, resetCommandMenuState, sendMessage, setInput, updatePendingSteers],
+    [readInputRevision, recordSentMessage, resetCommandMenuState, sendMessage, setInput, updatePendingSteers],
   );
 
   /**
@@ -1228,6 +1312,14 @@ export function useChatComposerState({
       // The chat this send belongs to: the upload and session allocation below can outlast a
       // chat switch, and the cleanup at the end must not empty whichever chat is open by then.
       const submittedScope = draftScopeRef.current;
+      const submittedRevision = readInputRevision(submittedScope);
+
+      // Check route binding before `/btw`, queue, steer, and normal send so
+      // neither side questions nor turn submissions can land in a stale chat
+      // or allocate a duplicate session while the routed session resolves.
+      if (refuseUnresolvedRouteSession()) {
+        return;
+      }
 
       // `/btw <question>` never becomes a turn: checked before the in-flight
       // queue below, since that branch runs before slash-command
@@ -1297,7 +1389,7 @@ export function useChatComposerState({
             content: currentInput,
             attachments: currentAttachments,
             uploadedAttachments,
-          }, queuedSessionKey);
+          }, queuedSessionKey, submittedScope, submittedRevision);
           return;
         }
 
@@ -1306,7 +1398,7 @@ export function useChatComposerState({
           attachments: currentAttachments,
           uploadedAttachments,
           options: queuedOptions,
-        }, queuedSessionKey);
+        }, queuedSessionKey, { submittedScope, submittedRevision });
         return;
       }
 
@@ -1466,7 +1558,7 @@ export function useChatComposerState({
             attachments: currentAttachments,
             uploadedAttachments,
             options: sendOptions,
-          }, targetSessionId);
+          }, targetSessionId, { submittedScope, submittedRevision });
           return;
         }
       }
@@ -1559,6 +1651,7 @@ export function useChatComposerState({
       onSessionEstablished,
       provider,
       queueMessage,
+      readInputRevision,
       recordSentMessage,
       resetCommandMenuState,
       scrollToBottom,
@@ -1570,6 +1663,7 @@ export function useChatComposerState({
       slashCommands,
       steerIntoRunningTurn,
       supportsSteering,
+      refuseUnresolvedRouteSession,
       t,
     ],
   );
@@ -1979,6 +2073,13 @@ export function useChatComposerState({
 
   const cancelEditMessage = useCallback(() => {
     setEditingAnchorId(null);
+    // The stored draft is cleared here as well as through `setInput`: a
+    // cancel made on the way out of the session (quoting into a new one)
+    // is followed by a scope change before the state write is persisted, and
+    // the edited text would otherwise be waiting as a draft on return.
+    if (draftScopeRef.current) {
+      writeDraftText(draftScopeRef.current, '');
+    }
     setInput('');
     inputValueRef.current = '';
   }, [setInput]);
@@ -1986,6 +2087,7 @@ export function useChatComposerState({
   return {
     input,
     setInput,
+    submitDraftAction,
     editingAnchorId,
     beginEditMessage,
     cancelEditMessage,

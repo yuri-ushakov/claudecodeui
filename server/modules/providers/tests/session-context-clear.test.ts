@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { claudeRuntime } from '@/modules/providers/list/claude/claude-runtime.provider.js';
 import { ClaudeSessionSynchronizer } from '@/modules/providers/list/claude/claude-session-synchronizer.provider.js';
 import { providerTokenUsageService } from '@/modules/providers/services/provider-token-usage.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
@@ -152,6 +153,30 @@ test('the indexer leaves a cleared transcript with the session that left it', { 
   });
 });
 
+test('a first-prompt edit survives an early index, database reopen and late rescan', { concurrency: false }, async () => {
+  await withIsolatedSessions(async (directory) => {
+    const sessionId = 'original';
+    const original = await writeClaudeTranscript(directory, sessionId, ['old', 'old reply']);
+    const replacement = await writeClaudeTranscript(directory, 'replacement', ['new', 'new reply']);
+    indexTranscript(sessionId, original);
+    // The watcher can see the replacement before the SDK announces its id.
+    indexTranscript('replacement', replacement);
+    sessionsDb.replaceProviderSession(sessionId, 'replacement');
+    closeConnection();
+    await initializeDatabase();
+
+    const scanner = new ClaudeSessionSynchronizer();
+    assert.equal(await scanner.synchronizeFile(original), null);
+    await scanner.synchronizeFile(replacement);
+    assert.equal(sessionsDb.getAllSessions().length, 1);
+    const session = sessionsDb.getSessionById(sessionId);
+    assert.equal(session?.provider_session_id, 'replacement');
+    assert.equal(session?.jsonl_path, replacement);
+    const history = await sessionsService.fetchHistory(sessionId);
+    assert.deepEqual(history.messages.map((message) => message.content), ['new', 'new reply']);
+  });
+});
+
 test('clearing a session that has not run changes nothing', { concurrency: false }, async () => {
   await withIsolatedSessions(async () => {
     sessionsDb.createAppSession('fresh-session', 'claude', PROJECT_PATH);
@@ -174,6 +199,26 @@ test('clearing context is refused while the session is working', { concurrency: 
 
     await assert.rejects(sessionsService.clearSessionContext(sessionId), isAppError('SESSION_BUSY', 409));
     assert.equal(sessionsDb.getSessionById(sessionId)?.provider_session_id, sessionId);
+  });
+});
+
+test('clearing context leaves an agent running after the turn ends', { concurrency: false }, async (t) => {
+  await withIsolatedSessions(async (directory) => {
+    const sessionId = 'background-session';
+    const transcript = await writeClaudeTranscript(directory, sessionId, ['one', 'reply one']);
+    indexTranscript(sessionId, transcript);
+    const task = {
+      taskId: 'a1', toolUseId: 'toolu_a1', taskType: 'local_agent', description: 'Agent', startedAt: 1000,
+    };
+    t.mock.method(claudeRuntime, 'listBackgroundWork', () => [{ sessionId, tasks: [task] }]);
+    const discard = t.mock.method(claudeRuntime, 'discardSessionContext', () => {});
+
+    await assert.rejects(sessionsService.clearSessionContext(sessionId), isAppError('SESSION_BUSY', 409));
+    assert.equal(discard.mock.callCount(), 0);
+    const session = sessionsDb.getSessionById(sessionId);
+    assert.equal(session?.provider_session_id, sessionId);
+    assert.equal(session?.jsonl_path, transcript);
+    assert.deepEqual(sessionsDb.getClearedContextSegments(sessionId), []);
   });
 });
 
