@@ -5,7 +5,8 @@ import { useTranslation } from 'react-i18next';
 
 import { Tooltip, PillBar, Pill } from '@/shared/ui';
 import type { AppTab } from '@/shared/types';
-import { usePlugins,PluginIcon } from '@/modules/plugins';
+import { getLocalizedPluginText } from '@/shared/utils';
+import { usePlugins, PluginIcon } from '@/modules/plugins';
 import { orderTabs } from '@/modules/project-workspace/utils/workspaceTabOrder';
 
 type WorkspaceTabsProps = {
@@ -63,7 +64,7 @@ export default function WorkspaceTabs({
   shouldShowTasksTab,
   shouldShowBrowserTab,
 }: WorkspaceTabsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation(['common', 'settings']);
   const { plugins } = usePlugins();
 
   const builtInTabs: BuiltInTab[] = [
@@ -78,7 +79,7 @@ export default function WorkspaceTabs({
       tab: {
         kind: 'plugin',
         id: `plugin:${p.name}` as AppTab,
-        label: p.displayName,
+        label: getLocalizedPluginText(p, i18n).name,
         pluginName: p.name,
         iconFile: p.icon,
       } satisfies PluginTab,
