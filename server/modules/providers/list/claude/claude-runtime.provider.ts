@@ -1518,6 +1518,7 @@ export async function queryClaudeSDK(
         // The API has no client copy to fall back to. An unavailable
         // policy is not an instruction to turn off an existing hold.
         if (agentTurn && !options.toolsSettings) {
+          logHeldDecision('policy-unavailable', previous, mismatches, previous.instance);
           throw new AppError('Cannot confirm the tool policy for this held session.', {
             code: 'TOOL_POLICY_UNAVAILABLE', statusCode: 503,
           });
@@ -1797,6 +1798,12 @@ export async function queryClaudeSDK(
     const usageStartedAt = Date.now();
     const initialContext = sessionId && providerSessionId
       ? await context.readContextUsage?.(sessionId, providerSessionId, 0).catch(() => null) : null;
+    // The CLI can exit while context usage is loading. Let the caller report
+    // that failure before a deferred API acknowledgement is sent.
+    if (heldSession && (heldSession.closed || !heldSession.instance)) {
+      if (heldTurnReserved) heldSession.cancelReservation();
+      throw new Error('This session is no longer held.');
+    }
     let contextEpoch = initialContext?.contextEpoch ?? 0;
     let afterBoundary = false;
     let usageRevision = 0;

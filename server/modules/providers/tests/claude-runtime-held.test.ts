@@ -393,11 +393,40 @@ test('agent cannot retire a held conversation when the owner policy is unavailab
     const { script, sessionId } = harness;
     await startHeldChat(harness, userId);
     t.mock.method(userPreferencesDb, 'getPreferences', () => { throw new Error('database is locked'); });
+    const log = t.mock.method(console, 'log', () => {});
     const response = await post();
     assert.equal(response.status, 503);
+    assert.equal(log.mock.calls.filter(({ arguments: [message] }) =>
+      typeof message === 'string' && message.endsWith('decision=policy-unavailable')).length, 1);
     assert.equal(getHeldSession(sessionId)?.closed, false);
     assert.equal(script.starts(), 1);
     assert.equal(chatRunRegistry.isProcessing(sessionId), false);
+  });
+});
+
+test('agent reports a held CLI exit during context usage lookup before acknowledging the turn', async (t) => {
+  await withAgentConversation(t, async (harness, post, userId) => {
+    const { context, script, sessionId } = harness;
+    const held = await startHeldChat(harness, userId);
+    const readContextUsage = t.mock.fn(async () => {
+      script.end();
+      await waitFor(() => held.closed);
+      return null;
+    });
+    context.readContextUsage = readContextUsage;
+
+    const response = await post();
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/);
+    assert.equal(readContextUsage.mock.callCount(), 1);
+    const frames = await response.text();
+    assert.doesNotMatch(frames, /"type":"session-id"/);
+    assert.match(frames, /"type":"error".*session is no longer held/);
+    assert.equal(held.busy, false);
+    assert.equal(getHeldSession(sessionId), null);
+    assert.equal(chatRunRegistry.isProcessing(sessionId), false);
+    assert.equal(script.starts(), 1);
+    assert.equal(script.stdin.length, 1);
   });
 });
 
