@@ -96,7 +96,7 @@ export function createToolPolicyService(dependencies: ToolPolicyDependencies) {
   };
 }
 
-/** The resolver backed by `user_preferences`. */
+/** Chat and the Agent API resolve each user's tool policy from `user_preferences`. */
 export const toolPolicyService = createToolPolicyService({
   readPreferences: (userId) => userPreferencesDb.getPreferences(userId),
 });

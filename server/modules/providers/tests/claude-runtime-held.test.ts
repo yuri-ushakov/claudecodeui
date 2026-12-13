@@ -2,11 +2,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 
-import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import express from 'express';
+
+import { createAgentModule } from '@/modules/agent/index.js';
+import {
+  apiKeysDb, closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb, userDb, userPreferencesDb,
+} from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
 import { ClaudeSessionsProvider } from '@/modules/providers/list/claude/claude-sessions.provider.js';
 import { CLAUDE_PREDEFINED_MODELS } from '@/modules/providers/list/claude/claude-models.provider.js';
@@ -23,6 +29,7 @@ import type { AnyRecord, CompactionExecution, ContextCompaction, NormalizedMessa
 
 import { claudeCompaction } from '../list/claude/claude-compaction.provider.js';
 import { contextCompactionService } from '../services/context-compaction.service.js';
+import { providerModelsService } from '../services/provider-models.service.js';
 import { providerRuntimeService } from '../services/provider-runtime.service.js';
 import { sessionsService } from '../services/sessions.service.js';
 
@@ -255,6 +262,177 @@ test('a turn from another writer is served by the same process, and its events g
     assert.deepEqual(texts(station), ['first answer'], 'the old writer is left alone');
     assert.ok(kinds(tablet).includes('complete'), 'the second turn completes on its own writer');
     assert.ok(getHeldSession(sessionId), 'the process is still held afterwards');
+  });
+});
+
+/** Exercise the actual API key, policy, run registry and Claude runtime with only the CLI scripted. */
+async function withAgentConversation(
+  t: TestContext,
+  run: (harness: Harness, post: (body?: AnyRecord) => Promise<Response>, userId: number) => Promise<void>,
+) {
+  await withConversation('app-agent-held', async (harness) => {
+    const { cwd, sessionId, context } = harness;
+    const previousPath = process.env.DATABASE_PATH;
+    closeConnection();
+    process.env.DATABASE_PATH = path.join(cwd, 'agent.db');
+    try {
+      await initializeDatabase();
+      userDb.createUser('other-user', 'unused');
+      const userId = Number(userDb.createUser('owner', 'unused').id);
+      const { apiKey } = apiKeysDb.createApiKey(userId, 'test');
+      sessionsDb.createAppSession(sessionId, 'claude', cwd);
+      sessionsDb.assignProviderSessionId(sessionId, NATIVE_ID);
+      sessionsDb.setSessionModel(sessionId, 'opus');
+      context.resolveProviderSessionId = () => NATIVE_ID;
+      context.resolveResumeModel = (id, model) => providerModelsService.resolveResumeModel('claude', id, model);
+      t.mock.method(providerModelsService, 'getProviderModels', context.getProviderModels);
+      const unexpected = async () => { throw new Error('unexpected provider'); };
+      const app = express();
+      app.use(express.json());
+      app.use('/api/agent', createAgentModule({
+        queryClaude: (command, options, writer) => queryClaudeSDK(command, options, writer, context),
+        queryCursor: unexpected, queryCodex: unexpected, queryOpenCode: unexpected, queryAntigravity: unexpected,
+      }));
+      const server = app.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/agent`;
+      try {
+        await run(harness, (body = {}) => fetch(url, {
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
+          body: JSON.stringify({ projectPath: cwd, sessionId: NATIVE_ID, message: 'wake', ...body }),
+          signal: AbortSignal.timeout(5000),
+        }), userId);
+      } finally {
+        harness.script.end();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      chatRunRegistry.clearAll();
+      closeConnection();
+      if (previousPath === undefined) delete process.env.DATABASE_PATH;
+      else process.env.DATABASE_PATH = previousPath;
+    }
+  });
+}
+
+/** Finish the opening chat turn before the HTTP request arrives. */
+async function startHeldChat({ script, turn, sessionId }: Harness, userId: number, settings: AnyRecord = {}, effort?: string) {
+  const toolsSettings = { keepSessionAlive: true, ...settings };
+  userPreferencesDb.savePreferences(userId, { claudePermissions: toolsSettings });
+  const first = turn(createWriter(), 'chat', { turnSource: 'chat', toolsSettings, effort });
+  await waitFor(() => script.stdin.length === 1);
+  script.emit(result());
+  await first;
+  const held = getHeldSession(sessionId);
+  assert.ok(held);
+  return held;
+}
+
+test('agent reuses the chat process with the key owner policy and applies the requested mode and model', async (t) => {
+  await withAgentConversation(t, async (harness, post, userId) => {
+    const { script, sessionId } = harness;
+    const held = await startHeldChat(harness, userId, { skipPermissions: true, disallowedTools: ['Write'] }, 'high');
+    const models: string[] = [];
+    const modes: string[] = [];
+    held.instance!.setModel = async (model) => { models.push(model); };
+    held.instance!.setPermissionMode = async (mode) => { modes.push(mode); };
+
+    const response = await post({ permissionMode: 'default', model: 'sonnet', toolsSettings: { keepSessionAlive: false } });
+    assert.equal(response.status, 200);
+    await waitFor(() => script.stdin.length === 2 || script.starts() > 1);
+    assert.equal(script.starts(), 1);
+    script.emit(say('awake'));
+    script.emit(result());
+    const frames = await response.text();
+    assert.equal(getHeldSession(sessionId), held);
+    assert.equal(held.closed, false);
+    assert.equal(script.released(), false);
+    assert.equal(script.interrupts(), 0);
+    assert.deepEqual(models, ['sonnet']);
+    assert.deepEqual(modes, ['default']);
+    assert.equal(held.sdkOptions?.permissionMode, 'default');
+    assert.match(frames, /"type":"status".*"type":"session-id".*awake.*"type":"done"/s);
+    assert.equal(sessionsDb.getSessionById(sessionId)?.model, 'opus');
+  });
+});
+
+test('agent gets HTTP 409 before SSE or JSON when the held process is reserved outside the registry', async (t) => {
+  await withAgentConversation(t, async (harness, post, userId) => {
+    const { script, sessionId } = harness;
+    const held = await startHeldChat(harness, userId);
+    assert.ok(held.reserve());
+    for (const request of [{ stream: true }, { stream: false }, { stream: true, effort: 'high' }]) {
+      const response = await post({ ...request, model: 'sonnet' });
+      assert.equal(response.status, 409);
+      assert.match(response.headers.get('content-type') ?? '', /^application\/json/);
+      assert.match((await response.json() as { error: string }).error, /already serving a turn/);
+      assert.equal(chatRunRegistry.isProcessing(sessionId), false);
+      assert.equal(held.busy, true);
+      assert.equal(held.fingerprint.model, 'opus');
+      assert.equal(held.closed, false);
+      assert.equal(script.starts(), 1);
+      assert.equal(script.stdin.length, 1);
+    }
+    held.cancelReservation();
+    // Chat left the SDK mode unset, which may inherit bypass from user settings.
+    // An explicit API default still has to switch the CLI to manual approval.
+    const modes: string[] = [];
+    held.instance!.setPermissionMode = async (mode) => { modes.push(mode); };
+    const retry = await post({ permissionMode: 'default' });
+    await waitFor(() => script.stdin.length === 2);
+    script.emit(result());
+    assert.match(await retry.text(), /"type":"session-id"/);
+    assert.deepEqual(modes, ['default']);
+    assert.equal(script.starts(), 1);
+  });
+});
+
+test('agent cannot retire a held conversation when the owner policy is unavailable', async (t) => {
+  await withAgentConversation(t, async (harness, post, userId) => {
+    const { script, sessionId } = harness;
+    await startHeldChat(harness, userId);
+    t.mock.method(userPreferencesDb, 'getPreferences', () => { throw new Error('database is locked'); });
+    const response = await post();
+    assert.equal(response.status, 503);
+    assert.equal(getHeldSession(sessionId)?.closed, false);
+    assert.equal(script.starts(), 1);
+    assert.equal(chatRunRegistry.isProcessing(sessionId), false);
+  });
+});
+
+test('agent acknowledges only an admitted turn and reports a later CLI failure in the stream', async (t) => {
+  await withAgentConversation(t, async (harness, post, userId) => {
+    const { script } = harness;
+    const held = await startHeldChat(harness, userId);
+    held.instance!.setModel = async () => { throw new Error('model unavailable'); };
+    const rejected = await (await post({ model: 'sonnet' })).text();
+    assert.doesNotMatch(rejected, /"type":"session-id"/);
+    assert.match(rejected, /"type":"error".*model unavailable.*"type":"done"/s);
+    assert.equal(held.busy, false);
+    assert.equal(script.stdin.length, 1);
+
+    const accepted = await post();
+    assert.equal(accepted.status, 200);
+    await waitFor(() => script.stdin.length === 2);
+    script.end();
+    assert.match(await accepted.text(), /"type":"session-id".*"kind":"error".*"kind":"complete".*"exitCode":1.*"type":"done"/s);
+    assert.equal(script.starts(), 1);
+  });
+});
+
+test('agent without a held process or saved policy still resumes once and ignores request tool settings', async (t) => {
+  await withAgentConversation(t, async ({ script, sessionId }, post) => {
+    const response = await post({ toolsSettings: { keepSessionAlive: true } });
+    await waitFor(() => script.stdin.length === 1);
+    script.emit(result());
+    await waitFor(script.released);
+    script.end();
+    assert.match(await response.text(), /"type":"session-id"/);
+    assert.equal(script.starts(), 1);
+    assert.equal(script.options().resume, NATIVE_ID);
+    assert.equal(script.options().permissionMode, 'bypassPermissions');
+    assert.ok(!getHeldSession(sessionId));
   });
 });
 

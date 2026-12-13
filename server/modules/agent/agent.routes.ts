@@ -3,9 +3,8 @@ import path from 'path';
 
 import express from 'express';
 
+import { AppError, normalizeProjectPath } from '@/shared/index.js';
 import type { ProviderRunFunction } from '@/shared/types.js';
-
-import { normalizeProjectPath } from '../../shared/utils.js';
 
 /** The providers an Agent API run can start: the ones with a runtime and a model catalog. */
 const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
@@ -49,6 +48,7 @@ type AgentRouterDependencies = {
   githubTokens: { getActiveGithubToken(userId: number): string | null };
   projects: { createProjectPath(projectPath: string, customName: string | null): unknown };
   models: typeof import('../providers/index.js').providerModelsService;
+  toolPolicy: typeof import('../providers/index.js').toolPolicyService;
   /** The session gateway: an API run gets an app session row like a chat send, so the UI can list, open and subscribe to it. */
   sessions: {
     getSessionById(sessionId: string): AgentSessionRow | null;
@@ -875,7 +875,8 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
    *   }
    *
    * Error Response:
-   *   HTTP Status: 400, 401, 404 (unknown sessionId), 409 (session already mid-run), 500
+   *   HTTP Status: 400, 401, 404 (unknown sessionId), 409 (session already mid-run), 500,
+   *                503 (cannot confirm a held session's tool policy)
    *   Content-Type: application/json
    *   { success: false, error: "Error description" }
    *
@@ -1104,15 +1105,18 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
         res.setHeader('X-Accel-Buffering', 'no'); // Disable nginx buffering
       }
 
-      // The route's own opening events. `session-id` is the app session id:
-      // what the UI opens the conversation under, and what a later request
-      // passes back as `sessionId` to continue it.
-      writer.send({
-        type: 'status',
-        message: githubUrl ? 'Repository cloned and session started' : 'Session started',
-        projectPath: finalProjectPath
-      });
-      writer.send({ type: 'session-id', sessionId: appSessionId });
+      // Wake callers treat session-id as acceptance. A continued Claude turn
+      // can still lose the held process reservation after startRun succeeds.
+      const sendStarted = () => {
+        writer.send({
+          type: 'status',
+          message: githubUrl ? 'Repository cloned and session started' : 'Session started',
+          projectPath: finalProjectPath
+        });
+        writer.send({ type: 'session-id', sessionId: appSessionId });
+      };
+      const deferStart = provider === 'claude' && sessionRow !== null;
+      if (!deferStart) sendStarted();
 
       // A request without `model` runs on the catalog's DEFAULT, the value
       // /api/providers/:provider/models and the API docs advertise. It is the
@@ -1133,13 +1137,20 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
       if (provider === 'claude') {
         console.log('🤖 Starting Claude SDK session');
 
+        const policy = dependencies.toolPolicy.resolve({
+          provider, userId: req.user.id, clientToolsSettings: undefined,
+        });
         await queryClaudeSDK(message.trim(), {
           projectPath: finalProjectPath,
           cwd: finalProjectPath,
           sessionId: appSessionId,
           model: model || providerModels?.DEFAULT,
+          enforceModel: typeof model === 'string' && Boolean(model.trim()),
           effort,
           turnSource: 'agent',
+          onTurnStarted: deferStart ? sendStarted : undefined,
+          toolsSettings: policy.toolsSettings,
+          toolsSettingsSource: policy.source,
           permissionMode,
           // An explicitly requested mode is applied as is, even 'default' (see mapCliOptionsToSDK).
           enforcePermissionMode: requestedPermissionMode !== null,
@@ -1427,14 +1438,16 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
       }
 
     } catch (error) {
-      console.error('❌ External session error:', error);
-
       // Clean up on error
       if (finalProjectPath && cleanup && githubUrl && clonedProjectCreated) {
         const sessionIdForCleanup = run ? run.writer.getSessionId() : null;
         cleanupProject(finalProjectPath, sessionIdForCleanup);
       }
 
+      if (!res.headersSent && error instanceof AppError && ['SESSION_BUSY', 'TOOL_POLICY_UNAVAILABLE'].includes(error.code)) {
+        return res.status(error.statusCode).type('json').json({ error: error.message });
+      }
+      console.error('❌ External session error:', error);
       if (stream) {
         // For streaming, send error event and stop
         if (!writer) {
