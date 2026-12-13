@@ -62,7 +62,8 @@ import type {
   SideQuestionSink,
   SideQuestionOutcome,
 } from '@/shared/types.js';
-import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
+import { AppError, createCompleteMessage, createNormalizedMessage } from '@/shared/index.js';
+import { errorMessage } from '@/shared/utils.js';
 
 import { claudeBoundaryKey } from './claude-compaction.provider.js';
 import { BG_WAIT_CEILING_MS as HELD_BG_WAIT_CEILING_MS } from './claude-hold-ceilings.js';
@@ -1293,6 +1294,8 @@ export async function queryClaudeSDK(
   // policy against the user's server-side preferences before the turn gets
   // here, so every device sees the same answer.
   const managedCompact = typeof options.managedCompact === 'function' ? options.managedCompact : null;
+  const agentTurn = options.turnSource === 'agent';
+  let pendingStart = agentTurn ? options.onTurnStarted : undefined;
   const keepSessionAlive = Boolean(options.toolsSettings?.keepSessionAlive || (managedCompact && getHeldSession(sessionKey()!)));
   // An edited message rewinds the conversation, and a rewind is a startup
   // option (`resume` + `resumeSessionAt`): only a fresh process can do it.
@@ -1437,7 +1440,11 @@ export async function queryClaudeSDK(
   };
 
   try {
-    const resolvedModel = await context.resolveResumeModel(sessionId, options.model);
+    // An explicit API choice is scoped to this turn. The recorded model
+    // remains the default for the next chat send.
+    const resolvedModel = agentTurn && options.enforceModel === true
+      ? options.model.trim()
+      : await context.resolveResumeModel(sessionId, options.model);
     let effortModels: ProviderModelsDefinition = CLAUDE_PREDEFINED_MODELS;
     try {
       effortModels = await context.getProviderModels();
@@ -1492,12 +1499,30 @@ export async function queryClaudeSDK(
     // Decided before the callbacks below are built, so that they capture the
     // held session's writer relay rather than this one turn's writer.
     const previous = getHeldSession(sessionKey()!);
-    const mismatches = previous && keepSessionAlive && !rewindsConversation ? previous.mismatches(fingerprint) : [];
+    // An omitted effort accepts the running CLI's setting. A replacement
+    // must still record its own actual startup options.
+    const requested = previous && agentTurn && !options.effort
+      ? { ...fingerprint, effort: previous.fingerprint.effort } : fingerprint;
+    const mismatches = previous && keepSessionAlive && !rewindsConversation ? previous.mismatches(requested) : [];
     const reusable = previous && keepSessionAlive && !rewindsConversation
-      && (previous.matches(fingerprint) || (managedCompact && previous.fingerprint.cwd === options.cwd)) ? previous : null;
+      && (previous.matches(requested) || (managedCompact && previous.fingerprint.cwd === options.cwd)) ? previous : null;
     if (managedCompact && previous && !reusable) throw new Error('The held session cannot compact in this working directory.');
+    // Reserve before changing live settings. Even an incompatible agent
+    // request must leave a process serving someone else's turn alone.
+    if (previous && (reusable ? !reusable.reserve() : agentTurn && previous.busy)) {
+      logHeldDecision('busy', previous, mismatches, previous.instance);
+      throw new AppError('This session is already serving a turn.', { code: 'SESSION_BUSY', statusCode: 409 });
+    }
     if (!reusable && sessionKey()) {
       if (previous) {
+        // The API has no client copy to fall back to. An unavailable
+        // policy is not an instruction to turn off an existing hold.
+        if (agentTurn && !options.toolsSettings) {
+          logHeldDecision('policy-unavailable', previous, mismatches, previous.instance);
+          throw new AppError('Cannot confirm the tool policy for this held session.', {
+            code: 'TOOL_POLICY_UNAVAILABLE', statusCode: 503,
+          });
+        }
         // A held process this turn cannot continue on. It is ended for good:
         // left alone it would outlive its stdin on its background agents and
         // then fail their follow-up turns into the shared transcript.
@@ -1513,18 +1538,6 @@ export async function queryClaudeSDK(
       : keepSessionAlive && !rewindsConversation ? 'new' : rewindsConversation ? 'off(rewind)' : 'off';
 
     if (reusable) {
-      // Claimed before anything is applied. `applyTurn` sets the model and the
-      // permission mode on the live process and writes the tool list into the
-      // options the running turn reads from, so a turn that did all that and
-      // only then found the session busy would leave its settings on someone
-      // else's turn. Refusing here also keeps the process: falling through to
-      // the branch below would start a second one and `holdSession` would
-      // close this one, ending the turn it is serving.
-      if (!reusable.reserve()) {
-        logHeldDecision('busy', previous, [], reusable.instance);
-        throw new Error('This session is already serving a turn.');
-      }
-
       heldSession = reusable;
       heldTurnReserved = true;
       queryInstance = reusable.instance;
@@ -1785,10 +1798,18 @@ export async function queryClaudeSDK(
     const usageStartedAt = Date.now();
     const initialContext = sessionId && providerSessionId
       ? await context.readContextUsage?.(sessionId, providerSessionId, 0).catch(() => null) : null;
+    // The CLI can exit while context usage is loading. Let the caller report
+    // that failure before a deferred API acknowledgement is sent.
+    if (heldSession && (heldSession.closed || !heldSession.instance)) {
+      if (heldTurnReserved) heldSession.cancelReservation();
+      throw new Error('This session is no longer held.');
+    }
     let contextEpoch = initialContext?.contextEpoch ?? 0;
     let afterBoundary = false;
     let usageRevision = 0;
     logHeldDecision(heldDecision, previous, mismatches);
+    pendingStart?.();
+    pendingStart = undefined;
 
     // Track the query instance for abort capability
     if (sessionKey()) {
@@ -2130,6 +2151,9 @@ export async function queryClaudeSDK(
     // Complete
 
   } catch (error) {
+    // Until the API acknowledges the turn it owns the error response.
+    // A normalized event here would commit HTTP 200 even on a busy session.
+    if (pendingStart) throw error;
     console.error('SDK query error:', error);
 
     // Clean up session on error — only while this run still owns the map entry

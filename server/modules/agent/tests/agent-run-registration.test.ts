@@ -12,7 +12,7 @@ import { Codex } from '@openai/codex-sdk';
 import type { Thread, TurnOptions } from '@openai/codex-sdk';
 
 import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb, userDb } from '@/modules/database/index.js';
-import { providerModelsService, providerRuntimeService } from '@/modules/providers/index.js';
+import { providerModelsService, providerRuntimeService, toolPolicyService } from '@/modules/providers/index.js';
 import { chatRunRegistry, connectedClients } from '@/modules/websocket/index.js';
 import type { ContextCompaction, NormalizedMessage } from '@/shared/index.js';
 import { createNormalizedMessage } from '@/shared/index.js';
@@ -80,6 +80,7 @@ function createDependencies(queryClaude: RunFunction): AgentDependencies {
       },
     },
     runs: chatRunRegistry,
+    toolPolicy: toolPolicyService,
     queryClaude,
     queryCursor: unexpected as RunFunction,
     queryCodex: unexpected as RunFunction,

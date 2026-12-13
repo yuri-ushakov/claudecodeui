@@ -1,4 +1,5 @@
 import type { AnyRecord, ProviderRuntimeContext } from '@/shared/types.js';
+
 import { HELD_IDLE_MS } from './claude-hold-ceilings.js';
 
 /**
@@ -335,7 +336,10 @@ export class HeldClaudeSession {
     }
 
     const mode = permissionMode || 'default';
-    if (mode !== this.fingerprint.permissionMode) {
+    // An unset SDK mode inherits user settings, even though the fingerprint
+    // calls it 'default'. An explicit API default requires manual approval.
+    const inheritedMode = permissionMode === 'default' && this.sdkOptions?.permissionMode === undefined;
+    if (mode !== this.fingerprint.permissionMode || inheritedMode) {
       await this.instance!.setPermissionMode!(mode);
       this.fingerprint.permissionMode = mode;
       // `canUseTool` reads the mode off the options object it was built with,

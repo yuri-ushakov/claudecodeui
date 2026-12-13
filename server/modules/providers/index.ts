@@ -4,8 +4,7 @@ export { providerMcpService } from './services/mcp.service.js';
 export { providerCapabilitiesService } from './services/provider-capabilities.service.js';
 export { providerRuntimeService } from './services/provider-runtime.service.js';
 
-// toolPolicyService: used by the websocket module's chat gateway to run every
-// turn under the user's stored tool policy rather than the sending device's copy.
+// toolPolicyService supplies the user's stored policy to chat and Agent API turns.
 export { toolPolicyService } from './services/tool-policy.service.js';
 
 // providerModelsService: used by Commands to list models and resolve the active session model.

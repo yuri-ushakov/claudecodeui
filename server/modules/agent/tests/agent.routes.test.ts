@@ -30,6 +30,7 @@ function createDependencies(
     githubTokens: { getActiveGithubToken: () => null },
     projects: { createProjectPath: () => ({ outcome: 'created' }) },
     models: {} as AgentDependencies['models'],
+    toolPolicy: { resolve: () => ({ toolsSettings: undefined, source: 'client' }) },
     sessions: {
       getSessionById: () => null,
       getSessionByProviderSessionId: () => null,
