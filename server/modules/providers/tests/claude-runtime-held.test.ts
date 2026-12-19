@@ -265,6 +265,36 @@ test('a turn from another writer is served by the same process, and its events g
   });
 });
 
+test('a held Claude process can switch from acceptEdits to bypass and still respects a CLI refusal', async () => {
+  await withConversation('app-held-bypass', async ({ script, turn, sessionId }) => {
+    const first = turn(createWriter(), 'hello', { permissionMode: 'acceptEdits' });
+    await waitFor(() => script.stdin.length === 1);
+    script.emit(result());
+    await first;
+
+    const held = getHeldSession(sessionId);
+    assert.ok(held?.instance);
+    const options = script.options();
+    assert.equal(options.permissionMode, 'acceptEdits');
+    const canSwitch = options.allowDangerouslySkipPermissions;
+    const modes: string[] = [];
+    held.instance.setPermissionMode = async (mode) => {
+      if (mode === 'bypassPermissions' && !canSwitch) throw new Error('bypass_not_launched');
+      modes.push(mode);
+    };
+    await held.applyTurn({ permissionMode: 'bypassPermissions' });
+    assert.equal(canSwitch, true);
+    assert.equal(options.permissionMode, 'bypassPermissions');
+    await held.applyTurn({ permissionMode: 'plan' });
+    assert.deepEqual(modes, ['bypassPermissions', 'plan']);
+
+    held.instance.setPermissionMode = async () => { throw new Error('bypass_disabled'); };
+    await assert.rejects(held.applyTurn({ permissionMode: 'bypassPermissions' }), /bypass_disabled/);
+    assert.equal(held.fingerprint.permissionMode, 'plan');
+    assert.equal(options.permissionMode, 'plan');
+  });
+});
+
 /** Exercise the actual API key, policy, run registry and Claude runtime with only the CLI scripted. */
 async function withAgentConversation(
   t: TestContext,
@@ -762,6 +792,7 @@ test('a held process let go when the switch is turned off leaves the next one-sh
     await waitFor(() => script.starts() >= 2 && script.stdin.length === 1);
 
     assert.equal(script.starts(), 2, 'a one-shot process was started');
+    assert.equal(script.options().allowDangerouslySkipPermissions, undefined);
     assert.equal(getHeldSession(sessionId), null, 'nothing is held any more');
     assert.equal(old.released(), true, 'the old process had its stdin ended');
     const fresh = script.process(1);

@@ -1555,6 +1555,9 @@ export async function queryClaudeSDK(
         throw error;
       }
     } else if (keepSessionAlive && sessionKey()) {
+      // Opt in at launch so applyTurn can request bypass later. The initial
+      // mode stays unchanged and the CLI still enforces settings that forbid bypass.
+      sdkOptions.allowDangerouslySkipPermissions = true;
       heldSession = new HeldClaudeSession({
         sessionKey: sessionKey()!,
         fingerprint,
@@ -1761,6 +1764,7 @@ export async function queryClaudeSDK(
         // Keep notification behavior operational via runtime events even if hook registration fails.
         console.warn('Failed to initialize Claude query with hooks, retrying without hooks:', (hookError as Error)?.message || hookError);
         delete sdkOptions.hooks;
+        delete sdkOptions.allowDangerouslySkipPermissions;
         // The retry falls back to a one-shot run: the held stream cannot be
         // handed out twice, and this path is a compatibility fallback anyway.
         // The relay still points at this turn's writer, so the callbacks
