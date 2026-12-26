@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +13,7 @@ import { readProjectCompactionPolicy, runProjectCompactionHook } from '../servic
 async function project(
   check: (root: string, dirs: { scratch: string; config: string }) => Promise<void>,
 ): Promise<void> {
-  const scratch = await mkdtemp('/tmp/cloudcli-compaction-policy-');
+  const scratch = await mkdtemp(path.join(tmpdir(), 'cloudcli-compaction-policy-'));
   const root = path.join(scratch, 'project');
   const config = path.join(root, '.cloudcli/compaction.json');
   const old = process.env.CLOUDCLI_COMPACTION_ROOTS;
