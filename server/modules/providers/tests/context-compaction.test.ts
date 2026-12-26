@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -33,7 +34,7 @@ async function until(check: () => unknown): Promise<void> {
 }
 
 async function scratch(testCase: (fixture: { root: string; file: string; userId: number }) => Promise<void>): Promise<void> {
-  const root = await mkdtemp('/tmp/cloudcli-agy-compaction-');
+  const root = await mkdtemp(path.join(tmpdir(), 'cloudcli-agy-compaction-'));
   const overrides = {
     DATABASE_PATH: path.join(root, 'auth.db'),
     HOME: root,

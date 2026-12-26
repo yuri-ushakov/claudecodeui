@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -20,7 +21,7 @@ import { providerTokenUsageService } from '../services/provider-token-usage.serv
 import { sessionsService } from '../services/sessions.service.js';
 
 async function scratch(behavior: string, check: (file: string) => Promise<void>, indexed = true) {
-  const root = await mkdtemp('/tmp/cloudcli-codex-compact-');
+  const root = await mkdtemp(path.join(tmpdir(), 'cloudcli-codex-compact-'));
   const file = path.join(root, 'sessions', 'rollout-native-codex.jsonl');
   const env = {
     DATABASE_PATH: process.env.DATABASE_PATH, CLOUDCLI_COMPACTION_ROOTS: process.env.CLOUDCLI_COMPACTION_ROOTS,

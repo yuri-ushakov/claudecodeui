@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -11,7 +12,7 @@ import { closeConnection, contextCompactionsDb, initializeDatabase, sessionsDb }
 import { INIT_SCHEMA_SQL } from '../schema.js';
 
 test('compaction migration upgrades an isolated database copy and publishes the boundary with the epoch', async () => {
-  const dir = await mkdtemp('/tmp/cloudcli-compaction-migration-');
+  const dir = await mkdtemp(path.join(tmpdir(), 'cloudcli-compaction-migration-'));
   const previous = process.env.DATABASE_PATH;
   const legacyFile = path.join(dir, 'legacy.db');
   const copy = path.join(dir, 'copy.db');
