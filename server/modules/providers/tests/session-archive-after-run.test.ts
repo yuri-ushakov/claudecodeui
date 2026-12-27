@@ -172,3 +172,70 @@ test('archiveSessionAfterRun tells open sidebars the session is archived (schedu
     assert.equal(archived[0].action, 'archived');
   });
 });
+
+/**
+ * Real Claude transcripts: message rows carry `timestamp`; when a held session
+ * closes (minutes after its last message) Claude appends metadata rows without
+ * one — `last-prompt`, `api-request-route`, `cost-state` — which moves the
+ * file's mtime. Seen on scheduled runs 25–27.12: archived after the run, back
+ * in the sidebar ten minutes later.
+ */
+async function createTimestampedRun(appId: string, nativeId: string): Promise<{ transcript: string; lastMessageAt: Date }> {
+  await mkdir(transcriptDirectory, { recursive: true });
+  const transcript = path.join(transcriptDirectory, `${nativeId}.jsonl`);
+  const startedAt = new Date(Date.now() - 30 * 60_000);
+  const lastMessageAt = new Date(startedAt.getTime() + 13 * 60_000);
+  const row = (type: string, at: Date) => JSON.stringify({ type, sessionId: nativeId, cwd: PROJECT_PATH, timestamp: at.toISOString() });
+  await writeFile(transcript, `${row('user', startedAt)}\n${row('assistant', lastMessageAt)}\n`);
+  await utimes(transcript, lastMessageAt, lastMessageAt);
+
+  sessionsDb.createAppSession(appId, 'claude', PROJECT_PATH, 'Scheduled run');
+  sessionsDb.assignProviderSessionId(appId, nativeId);
+  // The watcher indexed the transcript while the run was going on.
+  await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+  return { transcript, lastMessageAt };
+}
+
+async function appendClosingMetadata(transcript: string, nativeId: string, at: Date): Promise<void> {
+  const rows = [
+    { type: 'last-prompt', lastPrompt: 'run the report', sessionId: nativeId },
+    { type: 'api-request-route', provider: 'anthropic', sessionId: nativeId },
+    { type: 'cost-state', totalCostUSD: 1.5, sessionId: nativeId },
+  ];
+  await appendFile(transcript, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  await utimes(transcript, at, at);
+}
+
+test('metadata Claude appends when a held session closes does not un-archive it', async () => {
+  await withIsolatedDatabase(async () => {
+    const { transcript, lastMessageAt } = await createTimestampedRun('app-meta', 'native-meta');
+    await sessionsService.archiveSessionAfterRun('app-meta');
+    assert.equal(sessionsDb.getSessionById('app-meta')?.isArchived, 1);
+
+    await appendClosingMetadata(transcript, 'native-meta', new Date(lastMessageAt.getTime() + 10 * 60_000));
+    // The watcher's poll and the start-up scan both index through the same
+    // per-file path (`ClaudeSessionSynchronizer.indexSession`).
+    await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+    await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+
+    const row = sessionsDb.getSessionById('app-meta');
+    assert.equal(row?.isArchived, 1, 'no new message: the row stays archived');
+    assert.equal(Date.parse(row?.updated_at ?? ''), lastMessageAt.getTime(), 'updated_at is the last message time, not mtime');
+  });
+});
+
+test('a new message after archiving still un-archives a timestamped transcript', async () => {
+  await withIsolatedDatabase(async () => {
+    const { transcript, lastMessageAt } = await createTimestampedRun('app-cont', 'native-cont');
+    await sessionsService.archiveSessionAfterRun('app-cont');
+    await appendClosingMetadata(transcript, 'native-cont', new Date(lastMessageAt.getTime() + 10 * 60_000));
+    await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+    assert.equal(sessionsDb.getSessionById('app-cont')?.isArchived, 1);
+
+    const continuedAt = new Date();
+    await appendFile(transcript, `${JSON.stringify({ type: 'user', sessionId: 'native-cont', cwd: PROJECT_PATH, timestamp: continuedAt.toISOString() })}\n`);
+    await utimes(transcript, continuedAt, continuedAt);
+    await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+    assert.equal(sessionsDb.getSessionById('app-cont')?.isArchived, 0, 'the user continued the chat');
+  });
+});

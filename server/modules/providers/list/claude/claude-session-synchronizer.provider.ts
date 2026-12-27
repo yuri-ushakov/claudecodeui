@@ -22,6 +22,29 @@ type ParsedSession = {
 const PROVIDER_TITLE_TAIL_BYTES = 2 * 1024 * 1024;
 
 /**
+ * Returns the top-level `timestamp` of the last row that has one. Only message
+ * rows carry it; metadata rows Claude appends after a turn do not.
+ */
+function findLastRowTimestamp(content: string): string | undefined {
+  const lines = content.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.includes('"timestamp"')) {
+      continue;
+    }
+    try {
+      const timestamp = (JSON.parse(line) as Record<string, unknown>).timestamp;
+      if (typeof timestamp === 'string' && !Number.isNaN(Date.parse(timestamp))) {
+        return timestamp;
+      }
+    } catch {
+      // A torn last row while Claude is still writing: look further back.
+    }
+  }
+  return undefined;
+}
+
+/**
  * Session indexer for Claude transcript artifacts.
  */
 export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
@@ -104,6 +127,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    */
   private async indexSession(parsed: ParsedSession, filePath: string): Promise<string | null> {
     const timestamps = await readFileTimestamps(filePath);
+    const lastActivityAt = await this.readLastActivityAt(filePath);
     if (this.skipRetiredTranscript(parsed.sessionId, filePath)) {
       return null;
     }
@@ -114,9 +138,61 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       parsed.projectPath,
       parsed.sessionName,
       timestamps.createdAt,
-      timestamps.updatedAt,
+      lastActivityAt ?? timestamps.updatedAt,
       filePath
     );
+  }
+
+  /**
+   * Time of the last message in a transcript: the `timestamp` of its last row
+   * that has one.
+   *
+   * The row's `updated_at` must not follow the file's mtime. Claude appends
+   * rows without a timestamp (`last-prompt`, `cost-state`, `ai-title`, …) when
+   * a held session closes, minutes after the last message; with mtime that
+   * looked like new activity and un-archived a session archived after its run
+   * (`sessionsDb.createSession`). Only a real message moves this time.
+   * Undefined when no row has a timestamp: the caller falls back to mtime.
+   */
+  private async readLastActivityAt(filePath: string): Promise<string | undefined> {
+    const tail = await this.readTranscriptTail(filePath);
+    const fromTail = tail && findLastRowTimestamp(tail.content);
+    if (fromTail || !tail?.truncated) {
+      return fromTail || undefined;
+    }
+    try {
+      return findLastRowTimestamp(await readFile(filePath, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Reads the last `PROVIDER_TITLE_TAIL_BYTES` of a transcript, starting on a
+   * whole row. Undefined on a missing or unreadable file.
+   */
+  private async readTranscriptTail(filePath: string): Promise<{ content: string; truncated: boolean } | undefined> {
+    try {
+      const handle = await open(filePath, 'r');
+      try {
+        const { size } = await handle.stat();
+        // One byte more than the tail: when that byte is a line break, the tail
+        // starts on a whole row, and the cut below keeps it.
+        const start = Math.max(0, size - PROVIDER_TITLE_TAIL_BYTES - 1);
+        const buffer = Buffer.alloc(size - start);
+        await handle.read(buffer, 0, buffer.length, start);
+        let content = buffer.toString('utf8');
+        if (start > 0) {
+          // Drop what is left of the row the read started in.
+          content = content.slice(content.indexOf('\n') + 1);
+        }
+        return { content, truncated: start > 0 };
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -214,28 +290,12 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    * shorter than the tail is read in full.
    */
   private async extractProviderTitle(filePath: string, sessionId: string): Promise<string | undefined> {
-    let content: string;
-    try {
-      const handle = await open(filePath, 'r');
-      try {
-        const { size } = await handle.stat();
-        // One byte more than the tail: when that byte is a line break, the tail
-        // starts on a whole row, and the cut below keeps it.
-        const start = Math.max(0, size - PROVIDER_TITLE_TAIL_BYTES - 1);
-        const buffer = Buffer.alloc(size - start);
-        await handle.read(buffer, 0, buffer.length, start);
-        content = buffer.toString('utf8');
-        if (start > 0) {
-          // Drop what is left of the row the read started in.
-          content = content.slice(content.indexOf('\n') + 1);
-        }
-      } finally {
-        await handle.close();
-      }
-    } catch {
+    const tail = await this.readTranscriptTail(filePath);
+    if (!tail) {
       // Ignore missing/unreadable files so sync can continue.
       return undefined;
     }
+    const { content } = tail;
 
     let customTitle: string | undefined;
     let aiTitle: string | undefined;
