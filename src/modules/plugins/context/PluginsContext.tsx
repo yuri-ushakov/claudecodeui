@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 
+import { useOptionalAuth } from '@/modules/auth/context/AuthContext';
 import { api, readApiErrorMessage } from '@/shared/api';
 import type { Plugin } from '@/shared/types';
 import { invalidateToolRendererModules } from '@/modules/plugins/tool-renderers/loadToolRendererModule';
@@ -65,9 +66,19 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // The provider sits outside ProtectedRoute, so a page opened signed out gets
+  // a 401 here; refetch once a user signs in and drop the list on sign-out.
+  // Without an AuthProvider (tests) the list is fetched once, as before.
+  const auth = useOptionalAuth();
+  const sessionKey = auth ? (auth.user ? String(auth.user.id ?? auth.user.username) : null) : 'no-auth';
   useEffect(() => {
+    if (sessionKey === null) {
+      setPlugins([]);
+      setPluginsError(null);
+      return;
+    }
     void refreshPlugins();
-  }, [refreshPlugins]);
+  }, [refreshPlugins, sessionKey]);
 
   const installPlugin = useCallback(async (url: string) => {
     try {
