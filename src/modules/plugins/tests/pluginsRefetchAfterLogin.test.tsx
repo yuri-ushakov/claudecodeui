@@ -17,12 +17,17 @@ const makeToken = () => {
 };
 
 let requested: string[] = [];
+// When set, /api/plugins waits for this gate (a slow reply of an old session).
+let pluginsGate: Promise<void> | null = null;
 
 function stubServer() {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     requested.push(url);
     const hasToken = Boolean(localStorage.getItem('auth-token'));
     if (url === '/api/plugins') {
+      if (pluginsGate) {
+        await pluginsGate;
+      }
       return hasToken
         ? new Response(JSON.stringify({ plugins: [{ name: 'hq-board', displayName: 'HQ Board' }] }), { status: 200 })
         : new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
@@ -51,6 +56,7 @@ describe('PluginsProvider and sign-in', () => {
     localStorage.clear();
     requested = [];
     authRef = null;
+    pluginsGate = null;
     stubServer();
   });
   afterEach(() => {
@@ -73,5 +79,29 @@ describe('PluginsProvider and sign-in', () => {
 
     act(() => authRef!.logout());
     await waitFor(() => expect(screen.getByTestId('plugins').textContent).toBe('none'));
+  });
+
+  it('ignores a late plugins reply that belongs to a session already signed out', async () => {
+    let release!: () => void;
+    pluginsGate = new Promise<void>((resolve) => { release = resolve; });
+    render(<AuthProvider><PluginsProvider><Probe /></PluginsProvider></AuthProvider>);
+    await waitFor(() => expect(requested).toContain('/api/auth/status'));
+
+    await act(async () => {
+      await authRef!.login('u', 'p');
+    });
+    await waitFor(() => expect(requested).toContain('/api/plugins'));
+
+    // Sign out while the reply is in flight; the server still answers with
+    // the old session's list (the token was read before sign-out).
+    act(() => authRef!.logout());
+    localStorage.setItem('auth-token', 'stale');
+    await act(async () => {
+      release();
+      await pluginsGate;
+    });
+    localStorage.removeItem('auth-token');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByTestId('plugins').textContent).toBe('none');
   });
 });

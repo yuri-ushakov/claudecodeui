@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 
 import { useOptionalAuth } from '@/modules/auth/context/AuthContext';
@@ -39,10 +39,17 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
   const [plugins, setPlugins] = useState<Plugin[]>([]);
   const [loading, setLoading] = useState(true);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
+  // Bumped on every sign-in/sign-out: a reply to a request of an earlier
+  // session must not restore or overwrite the current session's list.
+  const sessionGeneration = useRef(0);
 
   const refreshPlugins = useCallback(async () => {
+    const generation = sessionGeneration.current;
     try {
       const res = await api.plugins.list();
+      if (generation !== sessionGeneration.current) {
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setPlugins(data.plugins || []);
@@ -58,6 +65,9 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
         setPluginsError(errorMessage);
       }
     } catch (err) {
+      if (generation !== sessionGeneration.current) {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Failed to fetch plugins';
       setPluginsError(message);
       console.error('[Plugins] Failed to fetch plugins:', err);
@@ -72,9 +82,11 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
   const auth = useOptionalAuth();
   const sessionKey = auth ? (auth.user ? String(auth.user.id ?? auth.user.username) : null) : 'no-auth';
   useEffect(() => {
+    sessionGeneration.current += 1;
     if (sessionKey === null) {
       setPlugins([]);
       setPluginsError(null);
+      setLoading(false);
       return;
     }
     void refreshPlugins();
