@@ -239,3 +239,41 @@ test('a new message after archiving still un-archives a timestamped transcript',
     assert.equal(sessionsDb.getSessionById('app-cont')?.isArchived, 0, 'the user continued the chat');
   });
 });
+
+/** Indexes a disk-discovered transcript and returns its row's `updated_at` as epoch ms. */
+async function indexedUpdatedAt(nativeId: string, content: string, mtime: Date): Promise<number> {
+  await mkdir(transcriptDirectory, { recursive: true });
+  const transcript = path.join(transcriptDirectory, `${nativeId}.jsonl`);
+  await writeFile(transcript, content);
+  await utimes(transcript, mtime, mtime);
+  await sessionSynchronizerService.synchronizeProviderFile('claude', transcript);
+  return Date.parse(sessionsDb.getSessionById(nativeId)?.updated_at ?? '');
+}
+
+test('a transcript without message timestamps falls back to the file mtime', async () => {
+  await withIsolatedDatabase(async () => {
+    const mtime = new Date(Date.now() - 5 * 60_000);
+    const content = `${JSON.stringify({ type: 'user', sessionId: 'native-nots', cwd: PROJECT_PATH })}\n`
+      + `${JSON.stringify({ type: 'cost-state', sessionId: 'native-nots' })}\n`;
+    assert.equal(await indexedUpdatedAt('native-nots', content, mtime), mtime.getTime());
+  });
+});
+
+test('a torn last row is skipped: the previous message timestamp is used', async () => {
+  await withIsolatedDatabase(async () => {
+    const messageAt = new Date(Date.now() - 20 * 60_000);
+    const content = `${JSON.stringify({ type: 'user', sessionId: 'native-torn', cwd: PROJECT_PATH, timestamp: messageAt.toISOString() })}\n`
+      + `{"type":"assistant","sessionId":"native-torn","timestamp":"${new Date().toISOString()}","message":{"content":"half`;
+    assert.equal(await indexedUpdatedAt('native-torn', content, new Date()), messageAt.getTime());
+  });
+});
+
+test('a last message further back than the tail is found by reading the whole file', async () => {
+  await withIsolatedDatabase(async () => {
+    const messageAt = new Date(Date.now() - 20 * 60_000);
+    // One metadata row bigger than the 2 MiB tail buffer follows the message.
+    const bulky = JSON.stringify({ type: 'last-prompt', sessionId: 'native-big', lastPrompt: 'x'.repeat(3 * 1024 * 1024) });
+    const content = `${JSON.stringify({ type: 'user', sessionId: 'native-big', cwd: PROJECT_PATH, timestamp: messageAt.toISOString() })}\n${bulky}\n`;
+    assert.equal(await indexedUpdatedAt('native-big', content, new Date()), messageAt.getTime());
+  });
+});
