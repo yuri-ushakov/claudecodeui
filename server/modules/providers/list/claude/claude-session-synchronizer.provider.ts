@@ -12,14 +12,48 @@ import {
 } from '@/shared/utils.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 
+type TranscriptTail = { content: string; truncated: boolean };
+
 type ParsedSession = {
   sessionId: string;
   projectPath: string;
   sessionName?: string;
+  /** The transcript's tail, read once per index pass; undefined if unreadable. */
+  tail?: TranscriptTail;
 };
 
 // How much of a transcript's end is searched for Claude's title rows.
 const PROVIDER_TITLE_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Returns the top-level `timestamp` of the last row that has one. Only message
+ * rows carry it; metadata rows Claude appends after a turn do not.
+ *
+ * This is the last such row in file order, not the largest timestamp. Claude
+ * does not always write rows in timestamp order (e.g. transcript 1bf05140: an
+ * `attachment` at .427 precedes the `assistant` row at .426), so the result can
+ * be a few milliseconds earlier than the newest message — never later. An
+ * earlier time can only keep an archived row archived a little more readily;
+ * it cannot un-archive one.
+ */
+function findLastRowTimestamp(content: string): string | undefined {
+  const lines = content.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.includes('"timestamp"')) {
+      continue;
+    }
+    try {
+      const timestamp = (JSON.parse(line) as Record<string, unknown>).timestamp;
+      if (typeof timestamp === 'string' && !Number.isNaN(Date.parse(timestamp))) {
+        return timestamp;
+      }
+    } catch {
+      // A torn last row while Claude is still writing: look further back.
+    }
+  }
+  return undefined;
+}
 
 /**
  * Session indexer for Claude transcript artifacts.
@@ -104,6 +138,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    */
   private async indexSession(parsed: ParsedSession, filePath: string): Promise<string | null> {
     const timestamps = await readFileTimestamps(filePath);
+    const lastActivityAt = await this.readLastActivityAt(filePath, parsed.tail);
     if (this.skipRetiredTranscript(parsed.sessionId, filePath)) {
       return null;
     }
@@ -114,9 +149,60 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       parsed.projectPath,
       parsed.sessionName,
       timestamps.createdAt,
-      timestamps.updatedAt,
+      lastActivityAt ?? timestamps.updatedAt,
       filePath
     );
+  }
+
+  /**
+   * Time of the last message in a transcript: the `timestamp` of its last row
+   * that has one.
+   *
+   * The row's `updated_at` must not follow the file's mtime. Claude appends
+   * rows without a timestamp (`last-prompt`, `cost-state`, `ai-title`, …) when
+   * a held session closes, minutes after the last message; with mtime that
+   * looked like new activity and un-archived a session archived after its run
+   * (`sessionsDb.createSession`). Only a real message moves this time.
+   * Undefined when no row has a timestamp: the caller falls back to mtime.
+   */
+  private async readLastActivityAt(filePath: string, tail: TranscriptTail | undefined): Promise<string | undefined> {
+    const fromTail = tail && findLastRowTimestamp(tail.content);
+    if (fromTail || !tail?.truncated) {
+      return fromTail || undefined;
+    }
+    try {
+      return findLastRowTimestamp(await readFile(filePath, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Reads the last `PROVIDER_TITLE_TAIL_BYTES` of a transcript, starting on a
+   * whole row. Undefined on a missing or unreadable file.
+   */
+  private async readTranscriptTail(filePath: string): Promise<TranscriptTail | undefined> {
+    try {
+      const handle = await open(filePath, 'r');
+      try {
+        const { size } = await handle.stat();
+        // One byte more than the tail: when that byte is a line break, the tail
+        // starts on a whole row, and the cut below keeps it.
+        const start = Math.max(0, size - PROVIDER_TITLE_TAIL_BYTES - 1);
+        const buffer = Buffer.alloc(size - start);
+        await handle.read(buffer, 0, buffer.length, start);
+        let content = buffer.toString('utf8');
+        if (start > 0) {
+          // Drop what is left of the row the read started in.
+          content = content.slice(content.indexOf('\n') + 1);
+        }
+        return { content, truncated: start > 0 };
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -168,6 +254,10 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       return null;
     }
 
+    // Read once: the provider title below and the last-activity time in
+    // `indexSession` both come from the transcript's end.
+    const tail = await this.readTranscriptTail(filePath);
+
     // App-created sessions are keyed by an app id, so disk-discovered provider
     // ids must be resolved through the provider-id mapping first.
     const existingSession = sessionsDb.getSessionByProviderSessionId(parsed.sessionId)
@@ -178,17 +268,18 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
     // set with /rename, replaces the placeholder once. A prompt is never a
     // replacement: it would be one placeholder for another.
     if (existingSession?.name_is_provisional) {
-      const providerTitle = await this.extractProviderTitle(filePath, parsed.sessionId);
+      const providerTitle = this.extractProviderTitle(tail, parsed.sessionId);
       if (providerTitle) {
         const sessionName = normalizeSessionName(providerTitle, 'Untitled Claude Session');
         sessionsDb.adoptProviderSessionTitle(existingSession.session_id, parsed.sessionId, sessionName);
-        return { ...parsed, sessionName };
+        return { ...parsed, sessionName, tail };
       }
     }
     if (existingSessionName && existingSessionName !== 'Untitled Claude Session') {
       return {
         ...parsed,
         sessionName: normalizeSessionName(existingSessionName, 'Untitled Claude Session'),
+        tail,
       };
     }
 
@@ -200,6 +291,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
     return {
       ...parsed,
       sessionName: normalizeSessionName(sessionName, 'Untitled Claude Session'),
+      tail,
     };
   }
 
@@ -213,29 +305,12 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    * Claude repeats its title rows as a conversation goes on, and a transcript
    * shorter than the tail is read in full.
    */
-  private async extractProviderTitle(filePath: string, sessionId: string): Promise<string | undefined> {
-    let content: string;
-    try {
-      const handle = await open(filePath, 'r');
-      try {
-        const { size } = await handle.stat();
-        // One byte more than the tail: when that byte is a line break, the tail
-        // starts on a whole row, and the cut below keeps it.
-        const start = Math.max(0, size - PROVIDER_TITLE_TAIL_BYTES - 1);
-        const buffer = Buffer.alloc(size - start);
-        await handle.read(buffer, 0, buffer.length, start);
-        content = buffer.toString('utf8');
-        if (start > 0) {
-          // Drop what is left of the row the read started in.
-          content = content.slice(content.indexOf('\n') + 1);
-        }
-      } finally {
-        await handle.close();
-      }
-    } catch {
+  private extractProviderTitle(tail: TranscriptTail | undefined, sessionId: string): string | undefined {
+    if (!tail) {
       // Ignore missing/unreadable files so sync can continue.
       return undefined;
     }
+    const { content } = tail;
 
     let customTitle: string | undefined;
     let aiTitle: string | undefined;
